@@ -51,6 +51,10 @@ from leave_pass_storage import (
 from notification_storage import RECIPIENT_PARENT, RECIPIENT_TEACHER, ensure_notification, list_notifications, mark_notification_read, reconcile_teacher_inbox
 from whatsapp_delivery import normalize_ro_phone, whatsapp_link
 from student_profile_pdf import append_student_profile_pdf, find_student_profile
+from manual_absence import (
+    AbsenceConflictError, AbsenceSaveError, apply_absence_change, catalog_revision,
+    load_absence_view, publish_absence_catalog,
+)
 from openpyxl.formula.translate import Translator
 from catalog_photo_import import (
     PhotoImportError, ImportProposal, safe_zip_images, pair_catalog_images,
@@ -2181,11 +2185,10 @@ try:
 except DocumentStorageError as _inbox_error:
     st.warning(f"Inbox-ul nu a putut fi sincronizat în siguranță: {_inbox_error}")
 
-tab1, tab2, tab3, tab_del, tab4, tab5, tab6, tab7, tab8, tab9, tab_photo = st.tabs([
-    "➕ Adăugare Notă", 
-    "❌ Adăugare Absență", 
-    "✅ Motivare Absență", 
-    "🗑️ Ștergere Notă / Absență",
+tab1, tab_absences, tab_del, tab4, tab5, tab6, tab7, tab8, tab9, tab_photo = st.tabs([
+    "➕ Adăugare Notă",
+    "📋 Gestiune absențe",
+    "🗑️ Ștergere Notă",
     "📊 Fișă Elev",
     "📈 Centralizator Clasă",
     "📋 Raport Diriginte",
@@ -2697,6 +2700,29 @@ def _restore_manual_backup(path, backup):
     if backup and os.path.exists(backup):
         shutil.copy2(backup, path)
 
+def _get_manual_absence_view(file_path):
+    revision = catalog_revision(file_path)
+    cached = st.session_state.get("_manual_absence_view")
+    if cached is not None and cached[0] == file_path and cached[1].revision == revision:
+        return cached[1]
+    layout = {"Cultură Generală": DISCIPLINE_CG, "Module Tehnologice": MODULE_TH}
+    view = _measure_catalog_operation(
+        "absence_list_index", lambda: load_absence_view(file_path, ELEVI, layout, resolve_student_row),
+    )
+    st.session_state["_manual_absence_view"] = (file_path, view)
+    return view
+
+
+def _publish_manual_absence(expected_sha, content):
+    token = os.environ.get("GITHUB_TOKEN") or ""
+    if not token:
+        try:
+            token = str(st.secrets["GITHUB_TOKEN"])
+        except Exception:
+            pass
+    publish_absence_catalog(token, expected_sha, content)
+
+
 # --- TAB 1: NOTĂ ---
 if tab1.open:
     with tab1:
@@ -2773,247 +2799,210 @@ if tab1.open:
     
         _render_manual_grade()
     
-    # --- TAB 2: ABSENȚĂ ---
-if tab2.open:
-    with tab2:
+# --- GESTIUNE ABSENȚE ---
+if tab_absences.open:
+    with tab_absences:
         @st.fragment
         @_timed_catalog_call("absence_fragment_render")
-        def _render_manual_absence():
-            st.subheader("Adăugare Absență (Sloturi A1 - A30)")
-            col1, col2 = st.columns(2)
-            with col1:
-                elev_idx_a = st.selectbox("Selectează Elevul:", range(len(ELEVI)), format_func=lambda i: elev_options[i], key="elev_a")
-                cat_a = st.radio("Categorie Disciplină:", ["Cultură Generală", "Module Tehnologice"], key="cat_a")
-            with col2:
-                materii_a = [d[0] for d in DISCIPLINE_CG] if cat_a == "Cultură Generală" else [m[0] for m in MODULE_TH]
-                mat_idx_a = st.selectbox("Selectează Disciplina / Modulul:", range(len(materii_a)), format_func=lambda i: materii_a[i], key="mat_a")
-                data_abs = st.text_input("Data Absenței (DD.MM):", value=datetime.datetime.now().strftime("%d.%m"), key="data_a")
-                is_mot = st.checkbox("Absență Motivată (adaugă 'm')", value=False)
-                
-            if st.button("💾 Salvează Absența în Catalog", type="primary", use_container_width=True):
-                _manual_action_started = time.perf_counter()
-                if not os.path.exists(selected_file):
-                    st.error(f"Fișierul {selected_file} nu există!")
-                else:
-                    backup = None
-                    wb = None
-                    try:
-                        data_abs = _normalize_manual_ddmm(data_abs)
-                        backup = selected_file + ".manual.bak"
-                        _measure_catalog_operation("absence_backup", lambda: shutil.copy2(selected_file, backup))
-                        wb = _measure_catalog_operation("absence_workbook_open", lambda: openpyxl.load_workbook(selected_file))
-                        sheet_name = "Cultură Generală" if cat_a == "Cultură Generală" else "Module Tehnologice"
-                        ws = wb[sheet_name]
-                        student_row = resolve_student_row(wb, ELEVI[elev_idx_a])
-                        start_col = DISCIPLINE_CG[mat_idx_a][1] if cat_a == "Cultură Generală" else MODULE_TH[mat_idx_a][1]
-                        
-                        abs_val = f"{data_abs.strip()}m" if is_mot else data_abs.strip()
-                        
-                        slot_found = False
-                        for k in range(30):
-                            a_col = start_col + 21 + k
-                            cell_a = ws.cell(row=student_row, column=a_col)
-                            existing_abs = str(cell_a.value or "").strip()
-                            if existing_abs.lower().rstrip("m") == data_abs:
-                                requested = f"{data_abs}m" if is_mot else data_abs
-                                if existing_abs.lower() == requested.lower():
-                                    raise ValueError(f"Absența din {data_abs} există deja; nu a fost duplicată.")
-                                raise ValueError(f"Absența din {data_abs} există deja cu altă stare de motivare; salvarea este blocată.")
-                            if cell_a.value is None or str(cell_a.value).strip() == "":
-                                cell_a.value = abs_val
-                                cell_a.number_format = '@'
-                                slot_found = True
-                                slot_num = k + 1
-                                break
-                        if slot_found:
-                            if not update_excel_computed_values(selected_file, workbook=wb):
-                                _restore_manual_backup(selected_file, backup)
-                                raise RuntimeError("Recalcularea a eșuat; modificarea a fost anulată.")
-                            if push_to_github(selected_file):
-                                st.success(f"✅ Absență salvată și sincronizată: '{abs_val}' la {materii_a[mat_idx_a]} (Slot A{slot_num}) pentru {ELEVI[elev_idx_a][1]}")
-                                print(f"[catalog-performance] absence_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
-                                st.rerun(scope="fragment")
-                            else:
-                                _restore_manual_backup(selected_file, backup)
-                                raise RuntimeError("Sincronizarea privată a eșuat; modificarea locală a fost anulată.")
-                        else:
-                            st.error("❌ Toate cele 30 de sloturi de absențe sunt pline pentru această disciplină!")
-                        wb.close()
-                    except Exception as ex:
-                        st.error(f"Eroare la salvare: {ex}")
-    
-    
-        _render_manual_absence()
-    
-    # --- TAB 3: MOTIVARE ---
-if tab3.open:
-    with tab3:
-        @st.fragment
-        @_timed_catalog_call("motivation_fragment_render")
-        def _render_manual_motivation():
-            st.subheader("Motivare Absență Existentă")
-            col1, col2 = st.columns(2)
-            with col1:
-                elev_idx_m = st.selectbox("Selectează Elevul:", range(len(ELEVI)), format_func=lambda i: elev_options[i], key="elev_m")
-                cat_m = st.radio("Categorie Disciplină:", ["Cultură Generală", "Module Tehnologice"], key="cat_m")
-            with col2:
-                materii_m = [d[0] for d in DISCIPLINE_CG] if cat_m == "Cultură Generală" else [m[0] for m in MODULE_TH]
-                mat_idx_m = st.selectbox("Selectează Disciplina / Modulul:", range(len(materii_m)), format_func=lambda i: materii_m[i], key="mat_m")
-                data_mot = st.text_input("Data de motivat (ex: 21.09):", key="data_mot")
-    
-            if st.button("✅ Motivează Absența", type="primary", use_container_width=True):
-                _manual_action_started = time.perf_counter()
-                if not os.path.exists(selected_file):
-                    st.error(f"Fișierul {selected_file} nu există!")
-                elif not data_mot.strip():
-                    st.warning("Vă rugăm să introduceți data absenței!")
-                else:
-                    wb = None
-                    backup = None
-                    try:
-                        target_d = data_mot.strip()
-                        wb = _measure_catalog_operation("motivation_workbook_open", lambda: openpyxl.load_workbook(selected_file))
-                        sheet_name = "Cultură Generală" if cat_m == "Cultură Generală" else "Module Tehnologice"
-                        ws = wb[sheet_name]
-                        student_row = resolve_student_row(wb, ELEVI[elev_idx_m])
-                        start_col = DISCIPLINE_CG[mat_idx_m][1] if cat_m == "Cultură Generală" else MODULE_TH[mat_idx_m][1]
-    
-                        found = False
-                        already_motivated = False
-                        for k in range(30):
-                            a_col = start_col + 21 + k
-                            cell_a = ws.cell(row=student_row, column=a_col)
-                            val = str(cell_a.value).strip() if cell_a.value else ""
-                            if val == target_d:
-                                found = True
-                                break
-                            if val == f"{target_d}m":
-                                found = True
-                                already_motivated = True
-                                break
-    
-                        if not found:
-                            st.warning(f"Nu s-a găsit nicio absență nemotivată cu data '{target_d}'.")
-                        elif already_motivated:
-                            st.info(f"Absența din {target_d} este deja motivată!")
-                        else:
-                            backup = selected_file + ".manual.bak"
-                            _measure_catalog_operation("motivation_backup", lambda: shutil.copy2(selected_file, backup))
-                            cell_a.value = f"{target_d}m"
-                            cell_a.number_format = '@'
-                            if not update_excel_computed_values(selected_file, workbook=wb):
-                                raise RuntimeError("Recalcularea a eșuat; motivarea a fost anulată.")
-                            if not push_to_github(selected_file):
-                                raise RuntimeError("Sincronizarea privată a eșuat; motivarea locală a fost anulată.")
-                            st.success(f"✅ Absență motivată și sincronizată ('{target_d}m') pentru {ELEVI[elev_idx_m][1]} la {materii_m[mat_idx_m]}")
-                            print(f"[catalog-performance] motivation_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
-                            st.rerun(scope="fragment")
-                    except Exception as ex:
-                        _restore_manual_backup(selected_file, backup)
-                        st.error(f"Eroare la motivare: {ex}")
-                    finally:
-                        if wb is not None:
-                            wb.close()
-    
-        _render_manual_motivation()
-    
-    # --- TAB 4: ȘTERGERE NOTĂ / ABSENȚĂ ---
+        def _render_manual_absences():
+            st.subheader("Gestiune absențe")
+            feedback = st.session_state.pop("_manual_absence_feedback", None)
+            if feedback:
+                level, message = feedback
+                (st.success if level == "success" else st.warning)(message)
+
+            student_col, subject_col = st.columns(2)
+            with student_col:
+                student_idx = st.selectbox("Selectează elevul", range(len(ELEVI)),
+                                           format_func=lambda i: elev_options[i], key="absence_student")
+            with subject_col:
+                category = st.radio("Categorie", ["Cultură Generală", "Module Tehnologice"],
+                                    horizontal=True, key="absence_category")
+                subjects = DISCIPLINE_CG if category == "Cultură Generală" else MODULE_TH
+                subject_idx = st.selectbox(
+                    "Selectează disciplina / modulul", range(len(subjects)),
+                    format_func=lambda i: subjects[i][0], key=f"absence_subject_{category}",
+                )
+            if student_idx is None or subject_idx is None:
+                return
+            student = ELEVI[student_idx]
+            subject, start_col = subjects[subject_idx]
+            try:
+                view = _get_manual_absence_view(selected_file)
+                entries = view.for_subject(student, category, start_col)
+            except Exception:
+                st.error("Lista nu a putut fi citită sau identitatea elevului nu a putut fi verificată. Nicio modificare nu poate fi salvată.")
+                return
+
+            excused_count = sum(entry.motivated for entry in entries)
+            st.caption(f"{len(entries)} absențe · {len(entries) - excused_count} nemotivate · {excused_count} motivate")
+            context = (student_idx, str(student[3]).strip(), category, start_col)
+            add_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
+            list_key = hashlib.sha256(repr((context, entries)).encode("utf-8")).hexdigest()
+
+            add_col, manage_col = st.columns(2)
+            action = None
+            with add_col:
+                st.markdown("**Adaugă o absență**")
+                date_text = st.text_input("Data absenței (ZZ.LL)",
+                                          value=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).strftime("%d.%m"),
+                                          key=f"absence_date_{add_key}")
+                add_excused = st.checkbox("Înregistrează direct ca motivată", key=f"absence_excused_{add_key}")
+                if st.button("➕ Adaugă absența", type="primary", key=f"absence_add_{add_key}",
+                             disabled=not date_text.strip() or len(entries) >= 30):
+                    action = "add"
+                if len(entries) >= 30:
+                    st.caption("Toate cele 30 de sloturi sunt ocupate.")
+            with manage_col:
+                st.markdown("**Motivează sau șterge o absență**")
+                def format_entry(item):
+                    status = "motivată" if item.motivated else "nemotivată"
+                    if item.day_month is None:
+                        status += ", dată neobișnuită"
+                    return f"{item.date} · {status} (A{item.slot})"
+
+                entry = st.selectbox(
+                    "Absențe înregistrate", entries, index=None, format_func=format_entry,
+                    placeholder="Alege absența" if entries else "Nicio absență înregistrată",
+                    disabled=not entries, key=f"absence_entry_{list_key}",
+                )
+                entry_key = f"{list_key}_{entry.slot if entry else 0}"
+                if st.button("✅ Motivează absența", key=f"absence_explain_{entry_key}",
+                             disabled=entry is None or entry.motivated or entry.day_month is None):
+                    action = "excuse"
+                with st.popover("🗑️ Șterge absența", disabled=entry is None, key=f"absence_confirm_{entry_key}"):
+                    if entry is not None:
+                        st.write(f"Ștergi absența din {entry.date} (A{entry.slot}) pentru {student[1]} la {subject}?")
+                        if st.button("Confirmă ștergerea", type="primary", key=f"absence_delete_{entry_key}"):
+                            action = "delete"
+
+            if action is None or (action != "add" and entry not in entries):
+                return
+            try:
+                date = _normalize_manual_ddmm(date_text) if action == "add" else None
+                with st.spinner("Se salvează în catalog…"):
+                    result = _measure_catalog_operation(
+                        f"absence_{action}_action",
+                        lambda: apply_absence_change(
+                            selected_file, view, student, category, start_col, action,
+                            date=date, motivated=add_excused, entry=entry,
+                            resolve_row=resolve_student_row, recalculate=update_excel_computed_values,
+                            publish=_publish_manual_absence, measure=_measure_catalog_operation,
+                        ),
+                    )
+            except AbsenceConflictError as ex:
+                st.session_state.pop("_manual_absence_view", None)
+                refreshed = _measure_catalog_operation("absence_conflict_sync", sync_excel_from_private_repo)
+                if refreshed:
+                    st.session_state["_manual_absence_feedback"] = ("warning", str(ex))
+                    st.rerun(scope="fragment")
+                st.warning(str(ex))
+                return
+            except (ValueError, AbsenceSaveError) as ex:
+                st.error(str(ex))
+                return
+            except (OSError, RuntimeError):
+                st.error("Salvarea nu a fost confirmată. Reîncărcați catalogul înainte de a reîncerca.")
+                return
+
+            if result.view is None:
+                st.session_state.pop("_manual_absence_view", None)
+                if not _measure_catalog_operation("absence_local_refresh", sync_excel_from_private_repo):
+                    st.success("Modificarea a fost salvată în catalogul privat. Reîncărcați pagina pentru a actualiza lista.")
+                    return
+            else:
+                st.session_state["_manual_absence_view"] = (selected_file, result.view)
+            verb = {"add": "adăugată", "excuse": "motivată", "delete": "ștearsă"}[action]
+            st.session_state["_manual_absence_feedback"] = (
+                "success", f"Absența din {result.date} a fost {verb} și sincronizată pentru {student[1]} la {subject}.",
+            )
+            st.rerun(scope="fragment")
+
+        _render_manual_absences()
+
+# --- ȘTERGERE NOTĂ ---
 if tab_del.open:
     with tab_del:
         @st.fragment
         @_timed_catalog_call("delete_fragment_render")
         def _render_manual_delete():
-            st.subheader("🗑️ Ștergere Notă sau Absență Introduse")
+            st.subheader("🗑️ Ștergere Notă")
             col1, col2 = st.columns(2)
-            
             with col1:
                 elev_idx_del = st.selectbox("Selectează Elevul:", range(len(ELEVI)), format_func=lambda i: elev_options[i], key="elev_del")
                 cat_del = st.radio("Categorie Disciplină:", ["Cultură Generală", "Module Tehnologice"], key="cat_del")
-                tip_del = st.radio("Ce doriți să ștergeți?", ["Notă", "Absență"], key="tip_del")
-                
             with col2:
-                materii_del = [d[0] for d in DISCIPLINE_CG] if cat_del == "Cultură Generală" else [m[0] for m in MODULE_TH]
-                mat_idx_del = st.selectbox("Selectează Disciplina / Modulul:", range(len(materii_del)), format_func=lambda i: materii_del[i], key="mat_del")
-                
-                existing_items = []
-                item_coords = []
-                
-                if os.path.exists(selected_file):
+                subjects = DISCIPLINE_CG if cat_del == "Cultură Generală" else MODULE_TH
+                mat_idx_del = st.selectbox("Selectează Disciplina / Modulul:", range(len(subjects)),
+                                           format_func=lambda i: subjects[i][0], key=f"mat_del_{cat_del}")
+                student = ELEVI[elev_idx_del]
+                subject, start_col = subjects[mat_idx_del]
+                options = []
+                try:
+                    wb = openpyxl.load_workbook(selected_file, data_only=True)
                     try:
-                        wb = openpyxl.load_workbook(selected_file, data_only=True)
-                        sheet_name = "Cultură Generală" if cat_del == "Cultură Generală" else "Module Tehnologice"
-                        ws = wb[sheet_name]
-                        student_row = resolve_student_row(wb, ELEVI[elev_idx_del])
-                        start_col = DISCIPLINE_CG[mat_idx_del][1] if cat_del == "Cultură Generală" else MODULE_TH[mat_idx_del][1]
-                        
-                        if tip_del == "Notă":
-                            for k in range(10):
-                                n_col = start_col + (k * 2)
-                                d_col = n_col + 1
-                                n_val = ws.cell(row=student_row, column=n_col).value
-                                d_val = ws.cell(row=student_row, column=d_col).value
-                                if n_val is not None and str(n_val).strip() != "":
-                                    d_str = f" din data {d_val}" if d_val else ""
-                                    existing_items.append(f"Slot N{k+1}: Notă {n_val}{d_str}")
-                                    item_coords.append((n_col, d_col))
-                        else:
-                            for k in range(30):
-                                a_col = start_col + 21 + k
-                                a_val = ws.cell(row=student_row, column=a_col).value
-                                if a_val is not None and str(a_val).strip() != "":
-                                    existing_items.append(f"Slot A{k+1}: Absență '{a_val}'")
-                                    item_coords.append((a_col, None))
+                        ws = wb[cat_del]
+                        row = resolve_student_row(wb, student)
+                        for slot in range(10):
+                            col = start_col + slot * 2
+                            note = ws.cell(row=row, column=col).value
+                            if note is not None and str(note).strip() != "":
+                                options.append((slot, note, ws.cell(row=row, column=col + 1).value))
+                    finally:
                         wb.close()
-                    except Exception as ex:
-                        st.error(f"Eroare la citire: {ex}")
-    
-                if existing_items:
-                    item_selected_idx = st.selectbox(f"Selectează {tip_del} de șters:", range(len(existing_items)), format_func=lambda i: existing_items[i], key="item_del_sel")
-                    
-                    if st.button(f"🗑️ Șterge {tip_del} Selectată", type="primary", use_container_width=True):
-                        _manual_action_started = time.perf_counter()
-                        backup = None
-                        wb = None
-                        try:
-                            backup = selected_file + ".manual.bak"
-                            _measure_catalog_operation("delete_backup", lambda: shutil.copy2(selected_file, backup))
-                            wb = _measure_catalog_operation("delete_write_workbook_open", lambda: openpyxl.load_workbook(selected_file))
-                            sheet_name = "Cultură Generală" if cat_del == "Cultură Generală" else "Module Tehnologice"
-                            ws = wb[sheet_name]
-                            student_row = resolve_student_row(wb, ELEVI[elev_idx_del])
-                            c1, c2 = item_coords[item_selected_idx]
-                            expected = existing_items[item_selected_idx]
-                            actual = ws.cell(row=student_row, column=c1).value
-                            if tip_del == "Notă":
-                                date_val = ws.cell(row=student_row, column=c2).value
-                                actual_label = f"Slot N{(c1 - start_col) // 2 + 1}: Notă {actual}" + (f" din data {date_val}" if date_val else "")
-                            else:
-                                actual_label = f"Slot A{c1 - start_col - 20}: Absență '{actual}'"
-                            if actual_label != expected:
-                                raise RuntimeError("Înregistrarea s-a modificat între selectare și ștergere; operația a fost blocată.")
-                            ws.cell(row=student_row, column=c1).value = None
-                            if c2 is not None:
-                                ws.cell(row=student_row, column=c2).value = None
-                            if not update_excel_computed_values(selected_file, workbook=wb):
-                                raise RuntimeError("Recalcularea a eșuat; ștergerea a fost anulată.")
-                            if not push_to_github(selected_file):
-                                raise RuntimeError("Sincronizarea privată a eșuat; ștergerea locală a fost anulată.")
-                            st.success(f"✅ {expected} a fost ștearsă și sincronizată cu succes din catalog!")
-                            wb.close()
-                            print(f"[catalog-performance] delete_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
-                            st.rerun(scope="fragment")
-                        except Exception as ex:
-                            if wb is not None:
-                                try: wb.close()
-                                except Exception: pass
-                            _restore_manual_backup(selected_file, backup)
-                            st.error(f"Eroare la ștergere: {ex}")
-                else:
-                    st.info(f"ℹ️ Nu există nicio {tip_del.lower()} înregistrată pentru elevul selectat la {materii_del[mat_idx_del]}.")
-    
-    
+                except Exception as ex:
+                    st.error(f"Eroare la citire: {ex}")
+                    return
+
+                if not options:
+                    st.info(f"Nu există nicio notă înregistrată pentru elevul selectat la {subject}.")
+                    return
+
+                def label(item):
+                    slot, note, note_date = item
+                    return f"Slot N{slot + 1}: Notă {note}" + (f" din data {note_date}" if note_date else "")
+
+                context = (student[3], cat_del, start_col, options)
+                selector_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
+                selected = st.selectbox("Selectează Nota de șters:", options, format_func=label,
+                                        index=None, key=f"note_del_{selector_key}")
+                if not st.button("🗑️ Șterge Nota Selectată", type="primary", use_container_width=True,
+                                 disabled=selected is None, key=f"note_del_button_{selector_key}"):
+                    return
+
+                _manual_action_started = time.perf_counter()
+                backup = None
+                wb = None
+                try:
+                    wb = _measure_catalog_operation("delete_write_workbook_open", lambda: openpyxl.load_workbook(selected_file))
+                    ws = wb[cat_del]
+                    row = resolve_student_row(wb, student)
+                    slot = selected[0]
+                    col = start_col + slot * 2
+                    if (slot, ws.cell(row=row, column=col).value, ws.cell(row=row, column=col + 1).value) != selected:
+                        raise RuntimeError("Nota s-a modificat între selectare și ștergere. Operația a fost blocată.")
+                    backup_path = selected_file + ".manual.bak"
+                    _measure_catalog_operation("delete_backup", lambda: shutil.copy2(selected_file, backup_path))
+                    backup = backup_path
+                    ws.cell(row=row, column=col).value = None
+                    ws.cell(row=row, column=col + 1).value = None
+                    if not update_excel_computed_values(selected_file, workbook=wb):
+                        raise RuntimeError("Recalcularea a eșuat; ștergerea a fost anulată.")
+                    if not push_to_github(selected_file):
+                        raise RuntimeError("Sincronizarea privată a eșuat; ștergerea locală a fost anulată.")
+                    st.toast(f"{label(selected)} a fost ștearsă și sincronizată.")
+                    print(f"[catalog-performance] delete_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
+                    st.rerun(scope="fragment")
+                except Exception as ex:
+                    _restore_manual_backup(selected_file, backup)
+                    st.error(f"Eroare la ștergere: {ex}")
+                finally:
+                    if wb is not None:
+                        wb.close()
+
         _render_manual_delete()
-    
+
+
 def generate_parent_access_pdf(elev_idx, file_path):
     """Generează în memorie fișa individuală de acces pentru părintele/reprezentantul legal."""
     elev_info = ELEVI[elev_idx]
