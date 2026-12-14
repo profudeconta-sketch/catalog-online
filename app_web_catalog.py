@@ -2925,6 +2925,94 @@ if tab_grades.open:
         _render_manual_grades()
 
 
+def _handle_manual_absence_change(
+    file_path, view, student, category, subject, start_col, action, *,
+    date_key=None, motivated_key=None, entry=None,
+):
+    """Apply the exact row/slot shown when the teacher pressed Save."""
+    cache_key = "_manual_absence_view"
+
+    def feedback(level, message):
+        st.session_state["_manual_absence_row_feedback"] = (category, start_col, level, message)
+
+    try:
+        adding = action == "add"
+        date = _normalize_manual_ddmm(st.session_state.get(date_key)) if adding else None
+        motivated = st.session_state.get(motivated_key, False) if adding else False
+        result = _measure_catalog_operation(
+            f"absence_{action}_action",
+            lambda: apply_absence_change(
+                file_path, view, student, category, start_col, action,
+                date=date, motivated=motivated, entry=entry,
+                resolve_row=resolve_student_row, recalculate=update_excel_computed_values,
+                publish=_publish_manual_absence, measure=_measure_catalog_operation,
+            ),
+        )
+    except AbsenceConflictError as ex:
+        st.session_state.pop(cache_key, None)
+        refreshed = _measure_catalog_operation("absence_conflict_sync", sync_excel_from_private_repo)
+        message = str(ex) if refreshed else "Catalogul s-a schimbat și lista nu a putut fi actualizată. Reîncarcă pagina înainte de a reîncerca."
+        feedback("warning", message)
+        return
+    except (ValueError, AbsenceSaveError) as ex:
+        feedback("error", str(ex))
+        return
+    except (OSError, RuntimeError):
+        feedback("error", "Salvarea nu a fost confirmată. Reîncarcă pagina înainte de a reîncerca.")
+        return
+
+    if result.view is None:
+        st.session_state.pop(cache_key, None)
+        if not _measure_catalog_operation("absence_local_refresh", sync_excel_from_private_repo):
+            feedback("success", "Modificarea a fost salvată în catalogul privat. Reîncarcă pagina pentru a actualiza lista.")
+            return
+    else:
+        st.session_state[cache_key] = (file_path, result.view)
+    verb = {"add": "adăugată", "excuse": "motivată", "delete": "ștearsă"}[action]
+    feedback("success", f"Absența din {result.date} a fost {verb} și sincronizată pentru {student[1]} la {subject}.")
+
+
+def _render_manual_absence_editor(action, row_key, action_context, options):
+    _, _, _, _, subject, _ = action_context
+    with st.container(border=True, key=f"absence_editor_{row_key}"):
+        if action == "add":
+            date_key, motivated_key = f"absence_date_{row_key}", f"absence_motivated_{row_key}"
+            st.caption(f"Adaugă o absență la {subject}")
+            with st.form(key=f"absence_form_{row_key}", border=False):
+                date_col, status_col = st.columns(2, vertical_alignment="bottom")
+                with date_col:
+                    st.text_input("Data absenței (ZZ.LL)",
+                                  value=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).strftime("%d.%m"),
+                                  key=date_key)
+                with status_col:
+                    st.checkbox("Înregistrează direct ca motivată", key=motivated_key)
+                st.form_submit_button(
+                    "Salvează absența", type="primary", on_click=_handle_manual_absence_change,
+                    args=(*action_context, "add"), kwargs={"date_key": date_key, "motivated_key": motivated_key},
+                )
+        else:
+            def label(item):
+                status = "motivată" if item.motivated else "nemotivată"
+                if item.day_month is None:
+                    status += ", dată neobișnuită"
+                return f"{item.date or 'Fără dată'} · {status} (A{item.slot})"
+
+            signature = hashlib.sha256(repr(options).encode("utf-8")).hexdigest()
+            list_key = f"{row_key}_{action}_{signature}"
+            verb = "motivat" if action == "excuse" else "șters"
+            entry = st.selectbox(
+                f"Alege absența de {verb} la {subject}", options, index=None, format_func=label,
+                placeholder="Selectează absența", key=f"absence_entry_{list_key}",
+            )
+            st.button(
+                "Motivează absența" if action == "excuse" else "Confirmă ștergerea",
+                type="primary", disabled=entry is None,
+                key=f"absence_apply_{list_key}_{entry.slot if entry else 0}",
+                on_click=_handle_manual_absence_change, args=(*action_context, action),
+                kwargs={"entry": entry},
+            )
+
+
 # --- GESTIUNE ABSENȚE ---
 if tab_absences.open:
     with tab_absences:
@@ -2932,119 +3020,87 @@ if tab_absences.open:
         @_timed_catalog_call("absence_fragment_render")
         def _render_manual_absences():
             st.subheader("Gestiune absențe")
-            feedback = st.session_state.pop("_manual_absence_feedback", None)
-            if feedback:
-                level, message = feedback
-                (st.success if level == "success" else st.warning)(message)
+            feedback = st.session_state.pop("_manual_absence_row_feedback", None)
 
-            student_col, subject_col = st.columns(2)
-            with student_col:
-                student_idx = st.selectbox("Selectează elevul", range(len(ELEVI)),
-                                           format_func=lambda i: elev_options[i], key="absence_student")
-            with subject_col:
-                category = st.radio("Categorie", ["Cultură Generală", "Module Tehnologice"],
-                                    horizontal=True, key="absence_category")
-                subjects = DISCIPLINE_CG if category == "Cultură Generală" else MODULE_TH
-                subject_idx = st.selectbox(
-                    "Selectează disciplina / modulul", range(len(subjects)),
-                    format_func=lambda i: subjects[i][0], key=f"absence_subject_{category}",
-                )
-            if student_idx is None or subject_idx is None:
+            def show_feedback(message):
+                _, _, level, wording = message
+                {"success": st.success, "warning": st.warning, "error": st.error}[level](wording)
+
+            def toggle_editor(row_key, action):
+                target = (row_key, action)
+                if st.session_state.get("_manual_absence_editor") == target:
+                    st.session_state.pop("_manual_absence_editor", None)
+                else:
+                    st.session_state["_manual_absence_editor"] = target
+
+            student_idx = st.selectbox(
+                "Selectează elevul", range(len(ELEVI)), format_func=lambda i: elev_options[i],
+                key="absence_student", on_change=st.session_state.pop, args=("_manual_absence_editor", None),
+            )
+            if student_idx is None:
                 return
             student = ELEVI[student_idx]
-            subject, start_col = subjects[subject_idx]
+            layout = (("Cultură Generală", DISCIPLINE_CG), ("Module Tehnologice", MODULE_TH))
             try:
                 view = _get_manual_absence_view(selected_file)
-                entries = view.for_subject(student, category, start_col)
+                rows = [
+                    (category, [(subject, col, view.for_subject(student, category, col)) for subject, col in subjects])
+                    for category, subjects in layout
+                ]
             except Exception:
-                st.error("Lista nu a putut fi citită sau identitatea elevului nu a putut fi verificată. Nicio modificare nu poate fi salvată.")
+                if feedback:
+                    show_feedback(feedback)
+                st.error("Absențele nu au putut fi citite sau identitatea elevului nu a putut fi verificată. Salvarea nu este disponibilă.")
                 return
 
-            excused_count = sum(entry.motivated for entry in entries)
-            st.caption(f"{len(entries)} absențe · {len(entries) - excused_count} nemotivate · {excused_count} motivate")
-            context = (student_idx, str(student[3]).strip(), category, start_col)
-            add_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
-            list_key = hashlib.sha256(repr((context, entries)).encode("utf-8")).hexdigest()
-
-            add_col, manage_col = st.columns(2)
-            action = None
-            with add_col:
-                st.markdown("**Adaugă o absență**")
-                date_text = st.text_input("Data absenței (ZZ.LL)",
-                                          value=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).strftime("%d.%m"),
-                                          key=f"absence_date_{add_key}")
-                add_excused = st.checkbox("Înregistrează direct ca motivată", key=f"absence_excused_{add_key}")
-                if st.button("➕ Adaugă absența", type="primary", key=f"absence_add_{add_key}",
-                             disabled=not date_text.strip() or len(entries) >= 30):
-                    action = "add"
-                if len(entries) >= 30:
-                    st.caption("Toate cele 30 de sloturi sunt ocupate.")
-            with manage_col:
-                st.markdown("**Motivează sau șterge o absență**")
-                def format_entry(item):
-                    status = "motivată" if item.motivated else "nemotivată"
-                    if item.day_month is None:
-                        status += ", dată neobișnuită"
-                    return f"{item.date} · {status} (A{item.slot})"
-
-                entry = st.selectbox(
-                    "Absențe înregistrate", entries, index=None, format_func=format_entry,
-                    placeholder="Alege absența" if entries else "Nicio absență înregistrată",
-                    disabled=not entries, key=f"absence_entry_{list_key}",
-                )
-                entry_key = f"{list_key}_{entry.slot if entry else 0}"
-                if st.button("✅ Motivează absența", key=f"absence_explain_{entry_key}",
-                             disabled=entry is None or entry.motivated or entry.day_month is None):
-                    action = "excuse"
-                with st.popover("🗑️ Șterge absența", disabled=entry is None, key=f"absence_confirm_{entry_key}"):
-                    if entry is not None:
-                        st.write(f"Ștergi absența din {entry.date} (A{entry.slot}) pentru {student[1]} la {subject}?")
-                        if st.button("Confirmă ștergerea", type="primary", key=f"absence_delete_{entry_key}"):
-                            action = "delete"
-
-            if action is None or (action != "add" and entry not in entries):
-                return
-            try:
-                date = _normalize_manual_ddmm(date_text) if action == "add" else None
-                with st.spinner("Se salvează în catalog…"):
-                    result = _measure_catalog_operation(
-                        f"absence_{action}_action",
-                        lambda: apply_absence_change(
-                            selected_file, view, student, category, start_col, action,
-                            date=date, motivated=add_excused, entry=entry,
-                            resolve_row=resolve_student_row, recalculate=update_excel_computed_values,
-                            publish=_publish_manual_absence, measure=_measure_catalog_operation,
-                        ),
-                    )
-            except AbsenceConflictError as ex:
-                st.session_state.pop("_manual_absence_view", None)
-                refreshed = _measure_catalog_operation("absence_conflict_sync", sync_excel_from_private_repo)
-                if refreshed:
-                    st.session_state["_manual_absence_feedback"] = ("warning", str(ex))
-                    st.rerun(scope="fragment")
-                st.warning(str(ex))
-                return
-            except (ValueError, AbsenceSaveError) as ex:
-                st.error(str(ex))
-                return
-            except (OSError, RuntimeError):
-                st.error("Salvarea nu a fost confirmată. Reîncărcați catalogul înainte de a reîncerca.")
-                return
-
-            if result.view is None:
-                st.session_state.pop("_manual_absence_view", None)
-                if not _measure_catalog_operation("absence_local_refresh", sync_excel_from_private_repo):
-                    st.success("Modificarea a fost salvată în catalogul privat. Reîncărcați pagina pentru a actualiza lista.")
-                    return
-            else:
-                st.session_state["_manual_absence_view"] = (selected_file, result.view)
-            verb = {"add": "adăugată", "excuse": "motivată", "delete": "ștearsă"}[action]
-            st.session_state["_manual_absence_feedback"] = (
-                "success", f"Absența din {result.date} a fost {verb} și sincronizată pentru {student[1]} la {subject}.",
-            )
-            st.rerun(scope="fragment")
+            st.caption("Datele absențelor sunt grupate după starea lor. Folosește butoanele din dreptul disciplinei sau modulului.")
+            active_editor = st.session_state.get("_manual_absence_editor")
+            for group, (category, subjects) in enumerate(rows):
+                st.markdown(f"### {category}")
+                for subject, start_col, entries in subjects:
+                    context = (student_idx, str(student[3]).strip(), category, start_col)
+                    row_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
+                    row_id = f"{group}_{start_col}"
+                    unmotivated = tuple(item for item in entries if not item.motivated)
+                    motivated = tuple(item for item in entries if item.motivated)
+                    excusable = tuple(item for item in unmotivated if item.day_month is not None)
+                    availability = {"add": len(entries) < 30, "excuse": bool(excusable), "delete": bool(entries)}
+                    with st.container(key=f"absence_row_{row_id}"):
+                        title_col, dates_col, add_col, excuse_col, delete_col = st.columns(
+                            [2.5, 4.3, 1.25, 1.45, 1.25], gap="small", vertical_alignment="center",
+                        )
+                        with title_col:
+                            st.markdown(f"**{subject}**")
+                        with dates_col:
+                            if not entries:
+                                st.caption("Nicio absență")
+                            else:
+                                groups = (
+                                    f"{label} ({len(items)}) · " + "  ·  ".join(item.date or "fără dată" for item in items)
+                                    for label, items in (("Nemotivate", unmotivated), ("Motivate", motivated)) if items
+                                )
+                                st.text("\n".join(groups), width="stretch")
+                        actions = (
+                            (add_col, "add", "➕ Adaugă", f"Adaugă o absență la {subject}"),
+                            (excuse_col, "excuse", "✅ Motivează", f"Motivează o absență la {subject}"),
+                            (delete_col, "delete", "🗑️ Șterge", f"Șterge o absență la {subject}"),
+                        )
+                        for column, action, label, help_text in actions:
+                            column.button(
+                                label, key=f"absence_open_{action}_{row_id}_{row_key}",
+                                width="stretch", help=help_text, disabled=not availability[action],
+                                on_click=toggle_editor, args=(row_key, action),
+                                type="primary" if active_editor == (row_key, action) else "secondary",
+                            )
+                        if feedback and feedback[:2] == (category, start_col):
+                            show_feedback(feedback)
+                        if active_editor and active_editor[0] == row_key and availability[active_editor[1]]:
+                            action = active_editor[1]
+                            action_context = (selected_file, view, student, category, subject, start_col)
+                            _render_manual_absence_editor(action, row_key, action_context, excusable if action == "excuse" else entries)
 
         _render_manual_absences()
+
 
 def generate_parent_access_pdf(elev_idx, file_path):
     """Generează în memorie fișa individuală de acces pentru părintele/reprezentantul legal."""

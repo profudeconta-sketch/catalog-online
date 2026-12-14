@@ -124,7 +124,8 @@ def sync_excel_from_private_repo():
         wb.close()
     return True
 """
-    names = (*APP_HELPERS, "_get_manual_catalog_view", "_get_manual_absence_view", "_get_manual_grade_view", "_handle_manual_grade_change", "_render_manual_grade_editor", scene)
+    names = (*APP_HELPERS, "_get_manual_catalog_view", "_get_manual_absence_view", "_get_manual_grade_view", "_handle_manual_grade_change", "_render_manual_grade_editor", "_handle_manual_absence_change",
+             "_render_manual_absence_editor", scene)
     functions = "\n\n".join(ast.unparse(FUNCTIONS[name]) for name in names)
     if apptest:
         # AppTest runs full scripts. Browser testing can use the native fragment rerun.
@@ -148,47 +149,86 @@ class ManualAbsenceUITests(CatalogFixture):
 
     @property
     def picker(self):
-        return self.app.selectbox[2]
+        return self.app.selectbox[1]
 
-    def select_entry(self, slot):
+    def _row_button(self, action, group=0, col=8):
+        prefix = f"absence_open_{action}_{group}_{col}_"
+        return next(button for button in self.app.button if (button.key or "").startswith(prefix))
+
+    def _button(self, label):
+        return next(button for button in self.app.button if button.label == label)
+
+    def _open(self, action, group=0, col=8):
+        self._row_button(action, group, col).click().run()
+        self.assertFalse(self.app.exception)
+
+    def _select_entry(self, slot, category=GENERAL, start_col=8):
         view = self.app.session_state["_manual_absence_view"][1]
         student = STUDENTS[self.app.selectbox[0].value]
-        category = self.app.radio[0].value
-        start_col = LAYOUT[category][self.app.selectbox[1].value][1]
         option = next(entry for entry in view.for_subject(student, category, start_col) if entry.slot == slot)
         self.picker.select(option).run()
         self.assertFalse(self.app.exception)
 
-    def test_one_context_for_all_actions_and_no_selection_by_default(self):
-        self.assertEqual(len(self.app.selectbox), 3)
-        self.assertEqual(len(self.app.radio), 1)
-        self.assertIsNone(self.picker.value)
-        self.assertTrue(self.app.button[1].disabled)
+    def _add(self, date, motivated=False):
+        self.app.text_input[0].set_value(date)
+        self.app.checkbox[0].set_value(motivated)
+        self._button("Salvează absența").click().run()
+        self.assertFalse(self.app.exception)
+
+    def test_all_subjects_and_statuses_visible_with_student_selector_only(self):
+        self.assertEqual([x.label for x in self.app.selectbox], ["Selectează elevul"])
+        self.assertFalse(self.app.radio)
+        labels = [x.value for x in self.app.markdown]
+        for name in ("Română", "Matematică", "Bazele contabilității", "Modul fără absențe"):
+            self.assertIn(f"**{name}**", labels)
+        lines = [text.value for text in self.app.text]
+        self.assertIn("21.09  ·  21.09", lines[0])
+        self.assertIn("Motivate (1) · 10.10", lines[0])
+        self.assertIn("Nemotivate (1) · 22.10", lines)
+        self.assertIn("Nemotivate (1) · 07.10", lines)
+        self.assertIn("Nicio absență", [x.value for x in self.app.caption])
+        self.assertEqual(len(self.app.button), 12)
+        self.assertFalse(self._row_button("add", group=1, col=59).disabled)
+        self.assertTrue(self._row_button("excuse", group=1, col=59).disabled)
+        self.assertTrue(self._row_button("delete", group=1, col=59).disabled)
+        self.assertNotIn("sync_attempts", self.app.session_state)
         self.assertFalse(self.file.with_suffix(".xlsx.absence.bak").exists())
-        self.assertEqual(self.picker.options[:3], [
-            "21.09 · nemotivată (A1)", "21.09 · nemotivată (A3)", "10.10 · motivată (A4)",
+
+    def test_motivation_picker_contains_only_valid_unmotivated_absences(self):
+        self._open("excuse")
+        self.assertIsNone(self.picker.value)
+        self.assertTrue(self._button("Motivează absența").disabled)
+        self.assertEqual(self.picker.options, [
+            "21.09 · nemotivată (A1)", "21.09 · nemotivată (A3)",
+            "14.12.2026 · nemotivată (A8)", "05.11 · nemotivată (A30)",
         ])
-        self.select_entry(4)
-        self.assertTrue(self.app.button[1].disabled)
+        self._open("delete")
+        self.assertIn("10.10 · motivată (A4)", self.picker.options)
+        self.assertIn("31.11 · nemotivată, dată neobișnuită (A7)", self.picker.options)
+        self.assertIsNone(self.picker.value)
+        self.assertTrue(self._button("Confirmă ștergerea").disabled)
         self.assertEqual(self.app.session_state["index_reads"], 1)
+        self.assertNotIn("sync_attempts", self.app.session_state)
 
     def test_add_excuse_and_delete_use_the_same_student_and_subject(self):
-        self.app.text_input[0].set_value("08.10").run()
-        self.app.button[0].click().run()
-        self.assertFalse(self.app.exception)
-        self.assertIn("08.10 · nemotivată (A2)", self.picker.options)
+        self._open("add")
+        self._add("08.10")
+        self.assertIn("08.10", self.app.text[0].value.splitlines()[0])
         self.assertEqual(cell_values(self.file, GENERAL, 30), ("08.10",))
-        self.select_entry(2)
-        self.app.button[1].click().run()
+        self._open("excuse")
+        self._select_entry(2)
+        self._button("Motivează absența").click().run()
         self.assertFalse(self.app.exception)
         self.assertEqual(cell_values(self.file, GENERAL, 30), ("08.10m",))
-        self.assertIn("08.10 · motivată (A2)", self.picker.options)
+        self.assertNotIn("08.10 · nemotivată (A2)", self.picker.options)
+        self.assertIn("Motivate (2) · 08.10  ·  10.10", self.app.text[0].value)
         self.assertIsNone(self.picker.value)
-        self.select_entry(2)
-        self.assertTrue(self.app.button[1].disabled)
-        self.app.button[2].click().run()
+        self._open("delete")
+        self._select_entry(2)
+        self._button("Confirmă ștergerea").click().run()
         self.assertFalse(self.app.exception)
         self.assertIn("a fost ștearsă", self.app.success[0].value)
+        self.assertNotIn("08.10", self.app.text[0].value)
         self.assertEqual(cell_values(self.file, GENERAL, 29, 30, 31, 32, 80),
                          ("21.09", None, "21.09", "10.10M", "22.10"))
         self.assertEqual(cell_values(self.file, GENERAL, 29, row=10), ("12.10",))
@@ -197,58 +237,56 @@ class ManualAbsenceUITests(CatalogFixture):
         self.assertEqual(self.app.session_state["sync_attempts"], 3)
         self.assertEqual(self.app.session_state["index_reads"], 1)
         self.assertEqual(self.app.selectbox[0].value, 0)
-        self.assertEqual(self.app.selectbox[1].value, 0)
 
-    def test_can_add_directly_as_motivated_to_selected_module(self):
-        self.app.radio[0].set_value(MODULE).run()
-        self.app.text_input[0].set_value("02.11").run()
-        self.app.checkbox[0].check().run()
-        self.app.button[0].click().run()
-        self.assertFalse(self.app.exception)
+    def test_can_add_directly_as_motivated_to_module_row(self):
+        self._open("add", group=1)
+        self._add("02.11", motivated=True)
         self.assertEqual(cell_values(self.file, MODULE, 29, 30), ("07.10", "02.11m"))
         self.assertEqual(cell_values(self.file, GENERAL, 29, 30), ("21.09", None))
-        self.assertIn("02.11 · motivată (A2)", self.picker.options)
+        self.assertIn("Motivate (1) · 02.11", self.app.text[-1].value)
+        self.assertEqual(len(self.app.selectbox), 1)
 
     def test_selecting_duplicate_date_updates_only_selected_slot(self):
-        self.select_entry(3)
-        self.app.button[1].click().run()
+        self._open("excuse")
+        self._select_entry(3)
+        self._button("Motivează absența").click().run()
         self.assertFalse(self.app.exception)
         self.assertTrue(self.app.success)
         self.assertEqual(cell_values(self.file, GENERAL, 29, 31), ("21.09", "21.09m"))
 
     def test_cannot_add_duplicate_after_a_free_slot(self):
         original = self.file.read_bytes()
-        self.app.text_input[0].set_value("5/11").run()
-        self.app.button[0].click().run()
+        self._open("add")
+        self._add("5/11")
         self.assertIn("există deja", self.app.error[0].value)
         self.assertEqual(self.file.read_bytes(), original)
         self.assertNotIn("sync_attempts", self.app.session_state)
 
-    def test_switching_student_subject_or_category_clears_the_selection_without_reopening_workbook(self):
-        self.select_entry(1)
-        self.app.selectbox[0].select(1).run()
-        self.assertEqual(self.picker.options, ["12.10 · nemotivată (A1)"])
-        self.assertIsNone(self.picker.value)
-        self.app.selectbox[0].select(0).run()
-        self.select_entry(1)
-        self.app.selectbox[1].select(1).run()
+    def test_switching_student_or_opening_another_row_clears_the_editor(self):
+        self._open("delete")
+        self._select_entry(1)
+        self._open("delete", col=59)
         self.assertEqual(self.picker.options, ["22.10 · nemotivată (A1)"])
         self.assertIsNone(self.picker.value)
-        self.select_entry(1)
-        self.app.radio[0].set_value(MODULE).run()
-        self.assertEqual(self.picker.options, ["07.10 · nemotivată (A1)"])
+        self._select_entry(1, start_col=59)
+        self.app.selectbox[0].select(1).run()
+        self.assertEqual(len(self.app.selectbox), 1)
+        self.assertNotIn("_manual_absence_editor", self.app.session_state)
+        self.assertEqual([x.value for x in self.app.text], ["Nemotivate (1) · 12.10", "Nemotivate (1) · 12.11"])
+        self._open("delete", group=1)
+        self.assertEqual(self.picker.options, ["12.11 · nemotivată (A1)"])
         self.assertIsNone(self.picker.value)
-        self.app.selectbox[1].select(1).run()
-        self.assertFalse(self.picker.options)
-        self.assertTrue(self.picker.disabled)
-        self.assertTrue(self.app.button[1].disabled)
+        self._open("delete", group=1)
+        self.assertEqual(len(self.app.selectbox), 1)
         self.assertEqual(self.app.session_state["index_reads"], 1)
+        self.assertNotIn("sync_attempts", self.app.session_state)
 
     def test_sync_failure_does_not_change_live_excel(self):
         original = self.file.read_bytes()
-        self.select_entry(1)
+        self._open("excuse")
+        self._select_entry(1)
         self.app.session_state["sync_ok"] = False
-        self.app.button[1].click().run()
+        self._button("Motivează absența").click().run()
         self.assertFalse(self.app.exception)
         self.assertTrue(self.app.error)
         self.assertFalse(self.app.success)
@@ -258,9 +296,10 @@ class ManualAbsenceUITests(CatalogFixture):
         self.assertIn("21.09 · nemotivată (A1)", self.picker.options)
 
     def test_remote_conflict_refreshes_without_retry(self):
-        self.select_entry(1)
+        self._open("excuse")
+        self._select_entry(1)
         self.app.session_state["remote_ahead"] = True
-        self.app.button[1].click().run()
+        self._button("Motivează absența").click().run()
         self.assertFalse(self.app.exception)
         self.assertTrue(self.app.warning)
         self.assertFalse(self.app.success)
@@ -276,6 +315,7 @@ class ManualAbsenceUITests(CatalogFixture):
         self.assertFalse(self.app.exception)
         self.assertTrue(self.app.error)
         self.assertFalse(self.app.button)
+
 
 class AbsenceStorageTests(CatalogFixture):
     @staticmethod
