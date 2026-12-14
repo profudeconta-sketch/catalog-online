@@ -124,7 +124,7 @@ def sync_excel_from_private_repo():
         wb.close()
     return True
 """
-    names = (*APP_HELPERS, "_get_manual_catalog_view", "_get_manual_absence_view", "_get_manual_grade_view", "_handle_manual_grade_change", scene)
+    names = (*APP_HELPERS, "_get_manual_catalog_view", "_get_manual_absence_view", "_get_manual_grade_view", "_handle_manual_grade_change", "_render_manual_grade_editor", scene)
     functions = "\n\n".join(ast.unparse(FUNCTIONS[name]) for name in names)
     if apptest:
         # AppTest runs full scripts. Browser testing can use the native fragment rerun.

@@ -2745,8 +2745,10 @@ def _handle_manual_grade_change(
     value_key=None, date_key=None, entry=None,
 ):
     """Save in the widget callback so the fragment renders the updated list once."""
-    feedback_key = "_manual_grade_feedback"
     cache_key = "_manual_grade_view"
+
+    def feedback(level, message):
+        st.session_state["_manual_grade_feedback"] = (category, start_col, level, message)
     try:
         adding = action == "add"
         grade = st.session_state.get(value_key) if adding else None
@@ -2764,15 +2766,13 @@ def _handle_manual_grade_change(
         st.session_state.pop(cache_key, None)
         refreshed = _measure_catalog_operation("grade_conflict_sync", sync_excel_from_private_repo)
         message = str(ex) if refreshed else "Catalogul s-a schimbat și lista nu a putut fi actualizată. Reîncarcă pagina înainte de a reîncerca."
-        st.session_state[feedback_key] = ("warning", message)
+        feedback("warning", message)
         return
     except (ValueError, CatalogSaveError) as ex:
-        st.session_state[feedback_key] = ("error", str(ex))
+        feedback("error", str(ex))
         return
     except (OSError, RuntimeError):
-        st.session_state[feedback_key] = (
-            "error", "Salvarea nu a fost confirmată. Reîncarcă pagina înainte de a reîncerca.",
-        )
+        feedback("error", "Salvarea nu a fost confirmată. Reîncarcă pagina înainte de a reîncerca.")
         return
 
     if adding:
@@ -2781,17 +2781,60 @@ def _handle_manual_grade_change(
     if result.view is None:
         st.session_state.pop(cache_key, None)
         if not _measure_catalog_operation("grade_local_refresh", sync_excel_from_private_repo):
-            st.session_state[feedback_key] = (
-                "success", "Modificarea a fost salvată în catalogul privat. Reîncarcă pagina pentru a actualiza lista.",
-            )
+            feedback("success", "Modificarea a fost salvată în catalogul privat. Reîncarcă pagina pentru a actualiza lista.")
             return
     else:
         st.session_state[cache_key] = (file_path, result.view)
     verb = "adăugată" if adding else "ștearsă"
     shown_date = f" din {result.entry.date}" if result.entry.date else ""
-    st.session_state[feedback_key] = (
-        "success", f"Nota {result.entry.grade}{shown_date} a fost {verb} și sincronizată pentru {student[1]} la {subject}.",
-    )
+    feedback("success", f"Nota {result.entry.grade}{shown_date} a fost {verb} și sincronizată pentru {student[1]} la {subject}.")
+
+
+def _render_manual_grade_editor(action, row_key, action_context, entries):
+    _, _, _, _, subject, _ = action_context
+    with st.container(border=True, key=f"grade_editor_{row_key}"):
+        if action == "add":
+            if len(entries) >= GRADE_SLOTS:
+                st.caption(f"Toate cele {GRADE_SLOTS} de sloturi pentru note sunt ocupate.")
+                return
+            epoch = st.session_state.get("_manual_grade_entry_epoch", 0)
+            value_key, date_key = f"grade_value_{row_key}_{epoch}", f"grade_date_{row_key}"
+            st.caption(f"Adaugă o notă la {subject}")
+            with st.form(key=f"grade_form_{row_key}", border=False):
+                note_col, date_col = st.columns(2)
+                with note_col:
+                    st.number_input("Nota (1–10)", min_value=1, max_value=10, step=1,
+                                    value=None, placeholder="Introdu nota", key=value_key)
+                with date_col:
+                    st.text_input("Data notei (ZZ.LL)",
+                                  value=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).strftime("%d.%m"),
+                                  key=date_key)
+                st.form_submit_button(
+                    "Salvează nota", type="primary",
+                    on_click=_handle_manual_grade_change, args=(*action_context, "add"),
+                    kwargs={"value_key": value_key, "date_key": date_key},
+                )
+        elif action == "delete":
+            options = tuple(item for item in entries if item.can_delete)
+            if not options:
+                st.caption("Nu mai există note care pot fi șterse la această disciplină sau la acest modul.")
+                return
+
+            def label(item):
+                return f"Nota {item.grade} · {item.date or 'fără dată'} (N{item.slot})"
+
+            signature = hashlib.sha256(repr(options).encode("utf-8")).hexdigest()
+            list_key = f"{row_key}_{signature}"
+            entry = st.selectbox(
+                f"Alege nota de șters la {subject}", options, index=None,
+                format_func=label, placeholder="Selectează nota", key=f"grade_entry_{list_key}",
+            )
+            st.button(
+                "Confirmă ștergerea", type="primary", disabled=entry is None,
+                key=f"grade_delete_{list_key}_{entry.slot if entry else 0}",
+                on_click=_handle_manual_grade_change, args=(*action_context, "delete"),
+                kwargs={"entry": entry},
+            )
 
 
 # --- GESTIUNE NOTE ---
@@ -2802,86 +2845,82 @@ if tab_grades.open:
         def _render_manual_grades():
             st.subheader("Gestiune Note")
             feedback = st.session_state.pop("_manual_grade_feedback", None)
-            if feedback:
-                level, message = feedback
-                {"success": st.success, "warning": st.warning, "error": st.error}[level](message)
 
-            student_col, subject_col = st.columns(2)
-            with student_col:
-                student_idx = st.selectbox("Selectează elevul", range(len(ELEVI)),
-                                           format_func=lambda i: elev_options[i], key="grade_student")
-            with subject_col:
-                category = st.radio("Categorie", ["Cultură Generală", "Module Tehnologice"],
-                                    horizontal=True, key="grade_category")
-                subjects = DISCIPLINE_CG if category == "Cultură Generală" else MODULE_TH
-                subject_idx = st.selectbox(
-                    "Selectează disciplina / modulul", range(len(subjects)),
-                    format_func=lambda i: subjects[i][0], key=f"grade_subject_{category}",
-                )
-            if student_idx is None or subject_idx is None:
+            def show_feedback(message):
+                _, _, level, wording = message
+                {"success": st.success, "warning": st.warning, "error": st.error}[level](wording)
+
+            def toggle_editor(row_key, action):
+                target = (row_key, action)
+                if st.session_state.get("_manual_grade_editor") == target:
+                    st.session_state.pop("_manual_grade_editor", None)
+                else:
+                    st.session_state["_manual_grade_editor"] = target
+
+            student_idx = st.selectbox(
+                "Selectează elevul", range(len(ELEVI)), format_func=lambda i: elev_options[i],
+                key="grade_student", on_change=st.session_state.pop, args=("_manual_grade_editor", None),
+            )
+            if student_idx is None:
                 return
             student = ELEVI[student_idx]
-            subject, start_col = subjects[subject_idx]
+            layout = (("Cultură Generală", DISCIPLINE_CG), ("Module Tehnologice", MODULE_TH))
             try:
                 view = _get_manual_grade_view(selected_file)
-                entries = view.for_subject(student, category, start_col)
+                rows = [
+                    (category, [(subject, col, view.for_subject(student, category, col)) for subject, col in subjects])
+                    for category, subjects in layout
+                ]
             except Exception:
+                if feedback:
+                    show_feedback(feedback)
                 st.error("Notele nu au putut fi citite sau identitatea elevului nu a putut fi verificată. Salvarea nu este disponibilă.")
                 return
 
-            context = (student_idx, str(student[3]).strip(), category, start_col)
-            add_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
-            list_key = hashlib.sha256(repr((context, entries)).encode("utf-8")).hexdigest()
-            epoch = st.session_state.get("_manual_grade_entry_epoch", 0)
-            value_key, date_key = f"grade_value_{add_key}_{epoch}", f"grade_date_{add_key}"
-            action_context = (selected_file, view, student, category, subject, start_col)
-
-            add_col, manage_col = st.columns(2)
-            with add_col:
-                st.markdown("**Adaugă o notă**")
-                with st.form(key=f"grade_form_{add_key}"):
-                    st.number_input("Nota (1–10)", min_value=1, max_value=10, step=1,
-                                    value=None, placeholder="Introdu nota", key=value_key)
-                    st.text_input("Data notei (ZZ.LL)",
-                                  value=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).strftime("%d.%m"),
-                                  key=date_key)
-                    st.form_submit_button(
-                        "➕ Adaugă nota", type="primary", disabled=len(entries) >= GRADE_SLOTS,
-                        on_click=_handle_manual_grade_change, args=(*action_context, "add"),
-                        kwargs={"value_key": value_key, "date_key": date_key},
-                    )
-                if len(entries) >= GRADE_SLOTS:
-                    st.caption(f"Toate cele {GRADE_SLOTS} de sloturi pentru note sunt ocupate.")
-            with manage_col:
-                st.markdown("**Note înregistrate**")
-                if entries:
-                    st.dataframe(
-                        [{"Notă": e.grade, "Data": e.date or "Fără dată", "Slot": f"N{e.slot}"} for e in entries],
-                        hide_index=True, width="stretch",
-                    )
-                else:
-                    st.info("Nu există încă note la disciplina sau modulul selectat.")
-
-                def format_entry(item):
-                    return f"Nota {item.grade} · {item.date or 'fără dată'} (N{item.slot})"
-
-                entry = st.selectbox(
-                    "Alege nota de șters", entries, index=None, format_func=format_entry,
-                    placeholder="Selectează nota" if entries else "Nicio notă înregistrată",
-                    disabled=not entries, key=f"grade_entry_{list_key}",
-                )
-                entry_key = f"{list_key}_{entry.slot if entry else 0}"
-                if entry is not None and not entry.can_delete:
-                    st.caption("Slotul conține o formulă sau o eroare Excel și nu poate fi șters de aici.")
-                with st.popover("🗑️ Șterge nota", disabled=entry is None or not entry.can_delete,
-                                key=f"grade_confirm_{entry_key}"):
-                    if entry is not None and entry.can_delete:
-                        st.write(f"Ștergi nota {entry.grade} · {entry.date or 'fără dată'} (N{entry.slot}) pentru {student[1]} la {subject}?")
-                        st.button(
-                            "Confirmă ștergerea", type="primary", key=f"grade_delete_{entry_key}",
-                            on_click=_handle_manual_grade_change, args=(*action_context, "delete"),
-                            kwargs={"entry": entry},
+            st.caption("Notele sunt afișate cu data între paranteze. Pentru adăugare sau ștergere, folosește butonul din dreptul disciplinei.")
+            active_editor = st.session_state.get("_manual_grade_editor")
+            for group, (category, subjects) in enumerate(rows):
+                st.markdown(f"### {category}")
+                for subject, start_col, entries in subjects:
+                    context = (student_idx, str(student[3]).strip(), category, start_col)
+                    row_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
+                    row_id = f"{group}_{start_col}"
+                    can_add = len(entries) < GRADE_SLOTS
+                    can_delete = any(e.can_delete for e in entries)
+                    with st.container(key=f"grade_row_{row_id}"):
+                        title_col, grades_col, add_col, delete_col = st.columns(
+                            [2.7, 4.7, 1.3, 1.3], gap="small", vertical_alignment="center",
                         )
+                        with title_col:
+                            st.markdown(f"**{subject}**")
+                        with grades_col:
+                            if entries:
+                                st.text("  ·  ".join(f"{e.grade} ({e.date or 'fără dată'})" for e in entries), width="stretch")
+                            else:
+                                st.caption("Nicio notă")
+                        with add_col:
+                            st.button(
+                                "➕ Adaugă", key=f"grade_open_add_{row_id}_{row_key}",
+                                width="stretch", help=f"Adaugă o notă la {subject}",
+                                disabled=not can_add,
+                                on_click=toggle_editor, args=(row_key, "add"),
+                                type="primary" if active_editor == (row_key, "add") else "secondary",
+                            )
+                        with delete_col:
+                            st.button(
+                                "🗑️ Șterge", key=f"grade_open_delete_{row_id}_{row_key}",
+                                width="stretch", help=f"Șterge o notă la {subject}",
+                                disabled=not can_delete,
+                                on_click=toggle_editor, args=(row_key, "delete"),
+                                type="primary" if active_editor == (row_key, "delete") else "secondary",
+                            )
+                        if feedback and feedback[:2] == (category, start_col):
+                            show_feedback(feedback)
+                        if active_editor and active_editor[0] == row_key:
+                            action = active_editor[1]
+                            if (action == "add" and can_add) or (action == "delete" and can_delete):
+                                action_context = (selected_file, view, student, category, subject, start_col)
+                                _render_manual_grade_editor(action, row_key, action_context, entries)
 
         _render_manual_grades()
 

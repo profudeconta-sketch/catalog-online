@@ -26,13 +26,22 @@ class GradeUITests(fixture.CatalogFixture):
 
     @property
     def picker(self):
-        return self.app.selectbox[2]
+        return self.app.selectbox[1]
 
-    def _select_entry(self, slot):
+    def _row_button(self, action, group=0, col=8):
+        prefix = f"grade_open_{action}_{group}_{col}_"
+        return next(button for button in self.app.button if (button.key or "").startswith(prefix))
+
+    def _button(self, label):
+        return next(button for button in self.app.button if button.label == label)
+
+    def _open(self, action, group=0, col=8):
+        self._row_button(action, group, col).click().run()
+        self.assertFalse(self.app.exception)
+
+    def _select_entry(self, slot, category=GENERAL, start_col=8):
         view = self.app.session_state["_manual_grade_view"][1]
         student = STUDENTS[self.app.selectbox[0].value]
-        category = self.app.radio[0].value
-        start_col = LAYOUT[category][self.app.selectbox[1].value][1]
         entry = next(item for item in view.for_subject(student, category, start_col) if item.slot == slot)
         self.picker.select(entry).run()
         self.assertFalse(self.app.exception)
@@ -40,59 +49,94 @@ class GradeUITests(fixture.CatalogFixture):
     def _add(self, grade, date):
         self.app.number_input[0].set_value(grade)
         self.app.text_input[0].set_value(date)
-        self.app.button[0].click().run()
+        self._button("Salvează nota").click().run()
         self.assertFalse(self.app.exception)
 
-    def test_existing_grades_and_dates_visible_without_preselection(self):
-        self.assertEqual(self.app.dataframe[0].value.to_dict("records"), [
-            {"Notă": "8", "Data": "20.09", "Slot": "N1"}, {"Notă": "10", "Data": "21.09", "Slot": "N2"},
-        ])
-        self.assertEqual(self.picker.options, ["Nota 8 · 20.09 (N1)", "Nota 10 · 21.09 (N2)"])
-        self.assertIsNone(self.picker.value)
-        self.assertIsNone(self.app.number_input[0].value)
-        self.assertEqual(len(self.app.button), 1)
+    def test_all_subjects_and_dates_visible_with_just_student_selector(self):
+        wb = openpyxl.load_workbook(self.file)
+        try:
+            wb[GENERAL].cell(row=9, column=59, value=6)
+            wb[GENERAL].cell(row=9, column=60, value="22.10")
+            wb[MODULE].cell(row=9, column=8, value=7)
+            wb[MODULE].cell(row=9, column=9, value="03.11")
+            wb.save(self.file)
+        finally:
+            wb.close()
+        self.app.run()
+        self.assertFalse(self.app.exception)
+        self.assertEqual([x.label for x in self.app.selectbox], ["Selectează elevul"])
+        self.assertFalse(self.app.radio)
+        labels = [x.value for x in self.app.markdown]
+        for name in ("Română", "Matematică", "Bazele contabilității", "Modul fără absențe"):
+            self.assertIn(f"**{name}**", labels)
+        lines = [text.value for text in self.app.text]
+        self.assertIn("8 (20.09)  ·  10 (21.09)", lines)
+        self.assertIn("6 (22.10)", lines)
+        self.assertIn("7 (03.11)", lines)
+        self.assertFalse(self.app.number_input)
+        self.assertEqual(len(self.app.button), 8)
+        self.assertFalse(self._row_button("add", group=1, col=59).disabled)
+        self.assertTrue(self._row_button("delete", group=1, col=59).disabled)
         self.assertNotIn("sync_attempts", self.app.session_state)
 
-    def test_add_and_confirm_delete_on_one_selection_refreshes_grades_and_averages(self):
+    def test_add_and_confirm_delete_on_one_row_refreshes_grades_and_averages(self):
+        self._open("add")
+        self.assertIsNone(self.app.number_input[0].value)
         self._add(9, "5/10")
         self.assertIn("Nota 9 din 05.10 a fost adăugată", self.app.success[0].value)
         self.assertIsNone(self.app.number_input[0].value)
-        self.assertEqual(self.picker.options[-1], "Nota 9 · 05.10 (N3)")
+        self.assertIn("9 (05.10)", self.app.text[0].value)
         self.assertEqual(fixture.cell_values(self.file, GENERAL, 8, 9, 10, 11, 12, 13, 28, 29),
                          (8, "20.09", 10, "21.09", 9, "05.10", 9, "21.09"))
+        self._open("delete")
+        self.assertIsNone(self.picker.value)
+        self.assertTrue(self._button("Confirmă ștergerea").disabled)
         self._select_entry(1)
-        self.app.button[1].click().run()
+        self._button("Confirmă ștergerea").click().run()
         self.assertFalse(self.app.exception)
         self.assertIn("Nota 8 din 20.09 a fost ștearsă", self.app.success[0].value)
         self.assertEqual(self.picker.options, ["Nota 10 · 21.09 (N2)", "Nota 9 · 05.10 (N3)"])
         self.assertIsNone(self.picker.value)
+        self.assertEqual(self.app.text[0].value, "10 (21.09)  ·  9 (05.10)")
         self.assertEqual(fixture.cell_values(self.file, GENERAL, 8, 9, 10, 11, 12, 13, 28, 29),
                          (None, None, 10, "21.09", 9, "05.10", 9.5, "21.09"))
         self.assertEqual(fixture.cell_values(self.file, GRADES, 5, 7), (9.5, 9.5))
         self.assertEqual(self.app.selectbox[0].value, 0)
-        self.assertEqual(self.app.selectbox[1].value, 0)
         self.assertEqual(self.app.session_state["sync_attempts"], 2)
         self.assertEqual(self.app.session_state["grade_index_reads"], 1)
 
-    def test_changing_elev_and_module_resets_selection_and_uses_cached_index(self):
+    def test_switching_student_closes_editor_and_module_button_targets_its_own_row(self):
+        self._open("delete")
         self._select_entry(1)
         self.app.selectbox[0].select(1).run()
-        self.assertTrue(self.picker.disabled)
-        self.assertIsNone(self.picker.value)
-        self.app.radio[0].set_value(MODULE).run()
+        self.assertEqual(len(self.app.selectbox), 1)
+        self.assertIsNone(self.app.session_state.get("_manual_grade_editor"))
+        self.assertFalse(self.app.text)
+        self.assertTrue(self._row_button("delete").disabled)
+        self._open("add", group=1)
         self._add(7, "04.11")
-        self.assertEqual(self.picker.options, ["Nota 7 · 04.11 (N1)"])
+        self.assertIn("Bazele contabilității", self.app.success[0].value)
+        self.assertEqual(self.app.text[0].value, "7 (04.11)")
         self.assertEqual(fixture.cell_values(self.file, MODULE, 8, 9, row=10), (7, "04.11"))
         self.assertEqual(fixture.cell_values(self.file, MODULE, 8, 9, row=9), (None, None))
         self.assertEqual(fixture.cell_values(self.file, GENERAL, 8, 9, row=10), (None, None))
-        self._select_entry(1)
-        self.app.selectbox[1].select(1).run()
-        self.assertTrue(self.picker.disabled)
-        self.assertIsNone(self.picker.value)
+        self.assertTrue(self._row_button("delete").disabled)
+        self.assertFalse(self._row_button("delete", group=1).disabled)
+        self.assertEqual(len(self.app.selectbox), 1)
         self.assertEqual(self.app.session_state["grade_index_reads"], 1)
+
+    def test_only_one_editor_stays_open_and_no_action_is_sent_by_opening_it(self):
+        self._open("add")
+        self._open("add", group=1)
+        self.assertEqual(len(self.app.number_input), 1)
+        self.assertIn("Adaugă o notă la Bazele contabilității", [c.value for c in self.app.caption])
+        self._open("add", group=1)
+        self.assertFalse(self.app.number_input)
+        self.assertNotIn("sync_attempts", self.app.session_state)
 
     def test_invalid_grade_or_same_day_do_not_publish(self):
         original = self.file.read_bytes()
+        self._open("add")
         self._add(None, "03.12")
         self.assertIn("notă între 1 și 10", self.app.error[0].value)
         self._add(9, "20/9")
@@ -103,6 +147,7 @@ class GradeUITests(fixture.CatalogFixture):
     def test_save_failure_keeps_original_pairs_and_backup(self):
         original = self.file.read_bytes()
         self.app.session_state["sync_ok"] = False
+        self._open("add")
         self._add(9, "05.10")
         self.assertTrue(self.app.error)
         self.assertFalse(self.app.success)
@@ -111,9 +156,10 @@ class GradeUITests(fixture.CatalogFixture):
         self.assertEqual(self.app.session_state["sync_attempts"], 1)
 
     def test_remote_conflict_refreshes_list_without_retrying_deletion(self):
+        self._open("delete")
         self._select_entry(1)
         self.app.session_state["remote_ahead"] = True
-        self.app.button[1].click().run()
+        self._button("Confirmă ștergerea").click().run()
         self.assertFalse(self.app.exception)
         self.assertTrue(self.app.warning)
         self.assertFalse(self.app.success)
