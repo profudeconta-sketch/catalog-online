@@ -43,7 +43,7 @@ class NotificationIntegrationGuards(unittest.TestCase):
     def test_teacher_inbox_unread_counter_uses_storage_semantics(self):
         p=self.teacher
         inbox=p.index("# Inbox global diriginte")
-        tabs=p.index("tab1, tab2",inbox)
+        tabs=p.index("= st.tabs([",inbox)
         block=p[inbox:tabs]
         self.assertIn(
             "list_notifications(recipient=RECIPIENT_TEACHER,unread_only=True)",
@@ -57,7 +57,7 @@ class NotificationIntegrationGuards(unittest.TestCase):
     def test_teacher_inbox_has_no_manual_mark_read_button(self):
         p=self.teacher
         inbox=p.index("# Inbox global diriginte")
-        tabs=p.index("tab1, tab2",inbox)
+        tabs=p.index("= st.tabs([",inbox)
         block=p[inbox:tabs]
         self.assertNotIn("Marchează ca văzut",block)
 
