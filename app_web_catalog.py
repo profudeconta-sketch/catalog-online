@@ -2697,6 +2697,52 @@ def _restore_manual_backup(path, backup):
     if backup and os.path.exists(backup):
         shutil.copy2(backup, path)
 
+def _manual_unexcused_date(cell):
+    """Return a real, unexcused date from an absence slot, never a formula."""
+    value = cell.value
+    if isinstance(value, datetime.date):
+        return value.strftime("%d.%m")
+    if cell.data_type in ("e", "f") or not isinstance(value, str):
+        return None
+
+    text = value.strip()
+    match = re.fullmatch(r"([0-9]{1,2})[./-]([0-9]{1,2})(?:[./-]([0-9]{2}|[0-9]{4}))?", text)
+    if not match:
+        return None
+    day, month, year = match.groups()
+    try:
+        # Without a year, allow 29 February as a valid catalog day/month.
+        datetime.date(int(year) + 2000 if year and len(year) == 2 else int(year or 2000),
+                      int(month), int(day))
+    except ValueError:
+        return None
+    return text
+
+
+def _manual_motivation_options(file_path, student, sheet_name, start_col):
+    """Read the selected A1–A30 block; keep only a versioned, session-local list."""
+    stat = os.stat(file_path)
+    revision = (stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+    key = (file_path, revision, student[3], sheet_name, start_col)
+    cached = st.session_state.get("_manual_motivation_options")
+    if cached is not None and cached[0] == key:
+        return cached[1]
+
+    wb = _measure_catalog_operation("motivation_list_workbook_open", lambda: openpyxl.load_workbook(file_path))
+    try:
+        row = resolve_student_row(wb, student)
+        ws = wb[sheet_name]
+        options = []
+        for slot in range(1, 31):
+            date = _manual_unexcused_date(ws.cell(row=row, column=start_col + 20 + slot))
+            if date is not None:
+                options.append((slot, date))
+    finally:
+        wb.close()
+    st.session_state["_manual_motivation_options"] = (key, options)
+    return options
+
+
 # --- TAB 1: NOTĂ ---
 if tab1.open:
     with tab1:
@@ -2852,69 +2898,85 @@ if tab3.open:
         @_timed_catalog_call("motivation_fragment_render")
         def _render_manual_motivation():
             st.subheader("Motivare Absență Existentă")
+            confirmation = st.session_state.pop("_manual_motivation_confirmation", None)
+            if confirmation:
+                st.success(confirmation)
+            warning = st.session_state.pop("_manual_motivation_warning", None)
+            if warning:
+                st.warning(warning)
             col1, col2 = st.columns(2)
             with col1:
                 elev_idx_m = st.selectbox("Selectează Elevul:", range(len(ELEVI)), format_func=lambda i: elev_options[i], key="elev_m")
                 cat_m = st.radio("Categorie Disciplină:", ["Cultură Generală", "Module Tehnologice"], key="cat_m")
             with col2:
-                materii_m = [d[0] for d in DISCIPLINE_CG] if cat_m == "Cultură Generală" else [m[0] for m in MODULE_TH]
-                mat_idx_m = st.selectbox("Selectează Disciplina / Modulul:", range(len(materii_m)), format_func=lambda i: materii_m[i], key="mat_m")
-                data_mot = st.text_input("Data de motivat (ex: 21.09):", key="data_mot")
-    
-            if st.button("✅ Motivează Absența", type="primary", use_container_width=True):
-                _manual_action_started = time.perf_counter()
-                if not os.path.exists(selected_file):
-                    st.error(f"Fișierul {selected_file} nu există!")
-                elif not data_mot.strip():
-                    st.warning("Vă rugăm să introduceți data absenței!")
+                subjects = DISCIPLINE_CG if cat_m == "Cultură Generală" else MODULE_TH
+                mat_idx_m = st.selectbox(
+                    "Selectează Disciplina / Modulul:", range(len(subjects)),
+                    format_func=lambda i: subjects[i][0], key=f"mat_m_{cat_m}",
+                )
+                subject_name, start_col = subjects[mat_idx_m]
+                student = ELEVI[elev_idx_m]
+                try:
+                    options = _manual_motivation_options(selected_file, student, cat_m, start_col)
+                except Exception:
+                    st.error("Lista absențelor nu a putut fi citită din catalog. Reîncărcați și încercați din nou.")
+                    options = []
+                    placeholder = "Lista nu este disponibilă"
                 else:
-                    wb = None
-                    backup = None
-                    try:
-                        target_d = data_mot.strip()
-                        wb = _measure_catalog_operation("motivation_workbook_open", lambda: openpyxl.load_workbook(selected_file))
-                        sheet_name = "Cultură Generală" if cat_m == "Cultură Generală" else "Module Tehnologice"
-                        ws = wb[sheet_name]
-                        student_row = resolve_student_row(wb, ELEVI[elev_idx_m])
-                        start_col = DISCIPLINE_CG[mat_idx_m][1] if cat_m == "Cultură Generală" else MODULE_TH[mat_idx_m][1]
-    
-                        found = False
-                        already_motivated = False
-                        for k in range(30):
-                            a_col = start_col + 21 + k
-                            cell_a = ws.cell(row=student_row, column=a_col)
-                            val = str(cell_a.value).strip() if cell_a.value else ""
-                            if val == target_d:
-                                found = True
-                                break
-                            if val == f"{target_d}m":
-                                found = True
-                                already_motivated = True
-                                break
-    
-                        if not found:
-                            st.warning(f"Nu s-a găsit nicio absență nemotivată cu data '{target_d}'.")
-                        elif already_motivated:
-                            st.info(f"Absența din {target_d} este deja motivată!")
-                        else:
-                            backup = selected_file + ".manual.bak"
-                            _measure_catalog_operation("motivation_backup", lambda: shutil.copy2(selected_file, backup))
-                            cell_a.value = f"{target_d}m"
-                            cell_a.number_format = '@'
-                            if not update_excel_computed_values(selected_file, workbook=wb):
-                                raise RuntimeError("Recalcularea a eșuat; motivarea a fost anulată.")
-                            if not push_to_github(selected_file):
-                                raise RuntimeError("Sincronizarea privată a eșuat; motivarea locală a fost anulată.")
-                            st.success(f"✅ Absență motivată și sincronizată ('{target_d}m') pentru {ELEVI[elev_idx_m][1]} la {materii_m[mat_idx_m]}")
-                            print(f"[catalog-performance] motivation_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
-                            st.rerun(scope="fragment")
-                    except Exception as ex:
-                        _restore_manual_backup(selected_file, backup)
-                        st.error(f"Eroare la motivare: {ex}")
-                    finally:
-                        if wb is not None:
-                            wb.close()
-    
+                    placeholder = "Alege data absenței" if options else "Nicio absență nemotivată"
+
+                # A changed context or list invalidates the previous selection.
+                context = (selected_file, elev_idx_m, cat_m, start_col, options)
+                selector_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
+                selected = st.selectbox(
+                    "Selectează absența nemotivată:", options, index=None,
+                    format_func=lambda option: f"{option[1]} (A{option[0]})",
+                    placeholder=placeholder, disabled=not options, key=f"absence_m_{selector_key}",
+                )
+
+            clicked = st.button("✅ Motivează Absența", type="primary", use_container_width=True, disabled=selected is None)
+            if not clicked or selected is None or selected not in options:
+                return
+
+            _manual_action_started = time.perf_counter()
+            wb = None
+            backup = None
+            slot, expected_date = selected
+            try:
+                wb = _measure_catalog_operation("motivation_workbook_open", lambda: openpyxl.load_workbook(selected_file))
+                student_row = resolve_student_row(wb, student)
+                cell = wb[cat_m].cell(row=student_row, column=start_col + 20 + slot)
+                if _manual_unexcused_date(cell) != expected_date:
+                    st.session_state.pop("_manual_motivation_options", None)
+                    st.session_state["_manual_motivation_warning"] = (
+                        "Absența selectată nu mai este disponibilă. Alegeți din nou din lista actualizată."
+                    )
+                    st.rerun(scope="fragment")
+
+                backup_path = selected_file + ".manual.bak"
+                _measure_catalog_operation("motivation_backup", lambda: shutil.copy2(selected_file, backup_path))
+                backup = backup_path
+                cell.value = f"{expected_date}m"
+                cell.number_format = '@'
+                if not update_excel_computed_values(selected_file, workbook=wb):
+                    raise RuntimeError("Recalcularea a eșuat; motivarea a fost anulată.")
+                if not push_to_github(selected_file):
+                    raise RuntimeError("Sincronizarea privată a eșuat; motivarea locală a fost anulată.")
+            except Exception as ex:
+                _restore_manual_backup(selected_file, backup)
+                st.error(f"Eroare la motivare: {ex}")
+                return
+            finally:
+                if wb is not None:
+                    wb.close()
+
+            st.session_state.pop("_manual_motivation_options", None)
+            st.session_state["_manual_motivation_confirmation"] = (
+                f"✅ Absența din {expected_date} a fost motivată și sincronizată pentru {student[1]} la {subject_name}."
+            )
+            print(f"[catalog-performance] motivation_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
+            st.rerun(scope="fragment")
+
         _render_manual_motivation()
     
     # --- TAB 4: ȘTERGERE NOTĂ / ABSENȚĂ ---
