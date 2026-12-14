@@ -8,12 +8,17 @@ import urllib.request
 import urllib.parse
 import json
 import base64
+from zoneinfo import ZoneInfo
 
 from document_storage import DOCUMENT_CATEGORIES, SCHOLARSHIP_TYPES, DocumentStorageError, build_document_record, store_new_document, parent_excuse_usage, validate_parent_excuse_hours, register_transmitted_parent_excuse, find_parent_excuse_document, list_student_documents, normalize_student_key, read_registered_document, register_first_school_document_access
 from parent_excuse_pdf import generate_parent_excuse_pdf
 from notification_storage import RECIPIENT_PARENT, RECIPIENT_TEACHER, ensure_notification, list_notifications, mark_parent_source_read, reconcile_parent_inbox
 from whatsapp_delivery import teacher_phone, whatsapp_link
 from conduct_view import ConductViewError, CONDUCT_ANNUAL_NOTICE, conduct_interval_rows, fetch_private_conduct_registry
+from parent_school_overview import (
+    YEAR_START, build_indicators, indicators_html, overview_summary, read_subject_overview,
+    registered_scholarship, subjects_html,
+)
 from nelutu_assistant import QUICK_TOPICS as _NELUTU_BASE_TOPICS
 from nelutu_parent_guide import TUTORIAL_TOPIC as NELUTU_TUTORIAL_TOPIC, TUTORIAL_TEXT as NELUTU_TUTORIAL_TEXT, answer_parent as nelutu_answer
 from nelutu_dialogue_adapter import answer_parent_dialogue as _nelutu_v2_answer
@@ -209,8 +214,8 @@ def sync_excel_from_github():
     except Exception:
         return False
 
-# Sincronizare la incarcarea portalului
-sync_excel_from_github()
+# Pentru avertizări distingem o citire confirmată de o copie locală anterioară.
+_catalog_snapshot_confirmed = bool(sync_excel_from_github())
 
 GESTIUNE_FILE = "gestiune_elevi.json"
 
@@ -279,9 +284,9 @@ def sync_gestiune_from_github():
         return False
         
 try:
-    sync_gestiune_from_github()
+    _scholarship_snapshot_confirmed = sync_gestiune_from_github()
 except Exception:
-    pass
+    _scholarship_snapshot_confirmed = False
 
 def get_current_elevi_parinti():
     if os.path.exists(GESTIUNE_FILE):
@@ -299,7 +304,8 @@ def get_current_elevi_parinti():
                             d["rand_excel"],
                             d["matricol"],
                             str(d.get("pin", "1234")),
-                            str(d.get("status_scolar", "ACTIV")).upper()
+                            str(d.get("status_scolar", "ACTIV")).upper(),
+                            registered_scholarship(d),
                         ))
                     return elevi_list
         except Exception:
@@ -485,6 +491,69 @@ def safe_float_str(val):
         return f"{float(val):.2f}"
     except Exception:
         return str(val)
+
+def _render_parent_school_situation(wb, student, *, status, catalog_confirmed, scholarship_confirmed, today):
+    layout = (("Cultură Generală", DISCIPLINE_CG), ("Module Tehnologice", MODULE_TH))
+    row = resolve_student_row(wb, student)
+    subjects = read_subject_overview(wb, row, layout)
+    summary = overview_summary(subjects)
+    target_key = str(student[3]).strip().casefold()
+
+    # Class aggregates keep the existing rankings. No other pupil's rows are rendered.
+    means, absences = [], []
+    for item in ELEVI:
+        if str(item[3]).strip().casefold() == target_key:
+            other_summary = summary
+        else:
+            other_row = resolve_student_row(wb, item)
+            other_summary = overview_summary(read_subject_overview(wb, other_row, layout))
+        means.append(other_summary["mg"])
+        absences.append(other_summary["tot_abs"])
+    valid_means = sorted((value for value in means if value is not None), reverse=True)
+    rank_mg = f"Locul {valid_means.index(summary['mg']) + 1} din {len(ELEVI)}" if summary["mg"] is not None else "Fără medie generală"
+    rank_abs = f"Locul {sorted(absences, reverse=True).index(summary['tot_abs']) + 1} din {len(ELEVI)}"
+
+    st.subheader("Situația școlară")
+    st.caption(f"Anul școlar {YEAR_START}–{YEAR_START + 1}")
+    if not catalog_confirmed:
+        st.warning("Catalogul nu a putut fi sincronizat. Situația afișată poate fi din ultima copie disponibilă.")
+    col_kpi1, col_kpi2, col_kpi3, col_kpi4, col_kpi5 = st.columns(5)
+    col_kpi1.metric("Media Cultură Gen.", safe_float_str(summary["mcg"]))
+    col_kpi2.metric("Media Module TH.", safe_float_str(summary["mth"]))
+    col_kpi3.metric("Media Generală", safe_float_str(summary["mg"]), help=rank_mg)
+    col_kpi4.metric(
+        "Media anuală la purtare", "Neîncheiată",
+        help="Se stabilește la finalul anului școlar din cele 5 note pe intervale, apoi se aplică regulile privind absențele nemotivate.",
+    )
+    col_kpi5.metric("Total Absențe", f"{summary['tot_abs']} ({summary['abs_nem']} nem. / {summary['abs_mot']} mot.)", help=rank_abs)
+    st.info(f"🏆 **Poziție în clasă** · Medii: **{rank_mg}** · Absențe: **{rank_abs}**")
+
+    active = status not in ("TRANSFERAT", "RETRAS")
+    scholarship = student[6] if len(student) > 6 else None
+    st.html(indicators_html(build_indicators(
+        subjects, today=today, scholarship=scholarship, catalog_confirmed=catalog_confirmed,
+        scholarship_confirmed=scholarship_confirmed, active=active,
+    )))
+    st.html(subjects_html(subjects, show_indicators=catalog_confirmed and active))
+
+    st.markdown("#### 🧭 Note la purtare — cele 5 intervale de cursuri")
+    try:
+        token = os.environ.get("GITHUB_TOKEN") or ""
+        try:
+            if hasattr(st, "secrets") and "GITHUB_TOKEN" in st.secrets:
+                token = token or str(st.secrets["GITHUB_TOKEN"])
+        except Exception:
+            pass
+        registry = fetch_private_conduct_registry(token)
+        conduct_rows = conduct_interval_rows(registry, student[3])
+        st.dataframe(conduct_rows, use_container_width=True, hide_index=True)
+    except ConductViewError:
+        st.warning(
+            "Notele la purtare nu pot fi confirmate momentan din sursa privată. "
+            "Pentru protecția datelor nu afișăm note locale posibil învechite."
+        )
+    st.info(CONDUCT_ANNUAL_NOTICE)
+
 
 student_found = None
 pin_correct = False
@@ -1354,172 +1423,19 @@ else:
     if not os.path.exists(excel_path):
         st.error(f"Fișierul catalog '{excel_path}' nu a fost găsit.")
     else:
+        wb = None
         try:
             wb = openpyxl.load_workbook(excel_path, data_only=True)
-            ws_cg = wb["Cultură Generală"]
-            ws_th = wb["Module Tehnologice"]
-            
-            # Recalculare statistici si clasamente pentru toti elevii din clasa
-            all_mgs = []
-            all_abs = []
-            student_specific_data = None
-
-            for e_item in ELEVI:
-                r_row = resolve_student_row(wb, e_item)
-                
-                c_avgs = []
-                t_nem = 0
-                t_mot = 0
-                
-                for _, c_col in DISCIPLINE_CG:
-                    nts = []
-                    for k in range(10):
-                        nv = ws_cg.cell(row=r_row, column=c_col + (k * 2)).value
-                        if nv is not None and str(nv).strip() != "":
-                            try: nts.append(float(nv))
-                            except Exception: pass
-                    if nts: c_avgs.append(round(sum(nts)/len(nts), 2))
-                    
-                    for k in range(30):
-                        av = ws_cg.cell(row=r_row, column=c_col + 21 + k).value
-                        if av is not None and str(av).strip() != "":
-                            sa = str(av).strip()
-                            if sa.endswith('m') or sa.endswith('M'): t_mot += 1
-                            else: t_nem += 1
-                            
-                h_avgs = []
-                for _, c_col in MODULE_TH:
-                    nts = []
-                    for k in range(10):
-                        nv = ws_th.cell(row=r_row, column=c_col + (k * 2)).value
-                        if nv is not None and str(nv).strip() != "":
-                            try: nts.append(float(nv))
-                            except Exception: pass
-                    if nts: h_avgs.append(round(sum(nts)/len(nts), 2))
-                    
-                    for k in range(30):
-                        av = ws_th.cell(row=r_row, column=c_col + 21 + k).value
-                        if av is not None and str(av).strip() != "":
-                            sa = str(av).strip()
-                            if sa.endswith('m') or sa.endswith('M'): t_mot += 1
-                            else: t_nem += 1
-
-                mcg_val = round(sum(c_avgs)/len(c_avgs), 2) if c_avgs else None
-                mth_val = round(sum(h_avgs)/len(h_avgs), 2) if h_avgs else None
-                
-                if mcg_val is not None and mth_val is not None: mg_val = round((mcg_val + mth_val)/2.0, 2)
-                elif mcg_val is not None: mg_val = mcg_val
-                elif mth_val is not None: mg_val = mth_val
-                else: mg_val = None
-                    
-                tot_abs_val = t_nem + t_mot
-                all_mgs.append((e_item[3], mg_val))
-                all_abs.append((e_item[3], tot_abs_val, t_nem))
-                
-                if str(e_item[3]).strip().lower() == str(student_found[3]).strip().lower():
-                    student_specific_data = {
-                        'mcg': mcg_val,
-                        'mth': mth_val,
-                        'mg': mg_val,
-                        'tot_abs': tot_abs_val,
-                        'abs_nem': t_nem,
-                        'abs_mot': t_mot
-                    }
-
-            # Clasament medii
-            valid_mgs_list = sorted([m[1] for m in all_mgs if m[1] is not None], reverse=True)
-            if student_specific_data['mg'] is not None and valid_mgs_list:
-                rank_mg_str = f"Locul {valid_mgs_list.index(student_specific_data['mg']) + 1} din {len(ELEVI)}"
-            else:
-                rank_mg_str = "Fără medie generală"
-
-            # Clasament absente
-            sorted_abs_list = sorted([a[1] for a in all_abs], reverse=True)
-            rank_abs_num = sorted_abs_list.index(student_specific_data['tot_abs']) + 1
-            rank_abs_str = f"Locul {rank_abs_num} din {len(ELEVI)}"
-
-            col_kpi1, col_kpi2, col_kpi3, col_kpi4, col_kpi5 = st.columns(5)
-            col_kpi1.metric("Media Cultură Gen.", safe_float_str(student_specific_data['mcg']))
-            col_kpi2.metric("Media Module TH.", safe_float_str(student_specific_data['mth']))
-            col_kpi3.metric("Media Generală", safe_float_str(student_specific_data['mg']), help=rank_mg_str)
-            col_kpi4.metric(
-                "Media anuală la purtare", "Neîncheiată",
-                help="Se stabilește la finalul anului școlar din cele 5 note pe intervale, apoi se aplică regulile privind absențele nemotivate.",
+            _render_parent_school_situation(
+                wb, student_found, status=status_scolar, catalog_confirmed=_catalog_snapshot_confirmed,
+                scholarship_confirmed=_scholarship_snapshot_confirmed,
+                today=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).date(),
             )
-            col_kpi5.metric("Total Absențe", f"{student_specific_data['tot_abs']} ({student_specific_data['abs_nem']} nem. / {student_specific_data['abs_mot']} mot.)", help=rank_abs_str)
-
-            st.info(f"🏆 **Poziție Școlară Elev în Clasă**: **{rank_mg_str}** în clasamentul mediilor generale | **{rank_abs_str}** în clasamentul numărului de absențe ({student_specific_data['tot_abs']} absențe din care {student_specific_data['abs_nem']} nemotivate).")
-
-            st.markdown("#### 🧭 Note la purtare — cele 5 intervale de cursuri")
-            try:
-                _conduct_token = os.environ.get("GITHUB_TOKEN") or ""
-                try:
-                    if hasattr(st, "secrets") and "GITHUB_TOKEN" in st.secrets:
-                        _conduct_token = _conduct_token or str(st.secrets["GITHUB_TOKEN"])
-                except Exception:
-                    pass
-                _conduct_registry = fetch_private_conduct_registry(_conduct_token)
-                _student_conduct_rows = conduct_interval_rows(_conduct_registry, student_found[3])
-                st.dataframe(_student_conduct_rows, use_container_width=True, hide_index=True)
-            except ConductViewError:
-                st.warning(
-                    "Notele la purtare nu pot fi confirmate momentan din sursa privată. "
-                    "Pentru protecția datelor nu afișăm note locale posibil învechite."
-                )
-            st.info(CONDUCT_ANNUAL_NOTICE)
-
-            st.divider()
-
-            s_row = resolve_student_row(wb, student_found)
-
-            for cat_title, ws, sub_list in [("📚 DISCIPLINE CULTURĂ GENERALĂ", ws_cg, DISCIPLINE_CG), ("⚙️ MODULE TEHNOLOGICE", ws_th, MODULE_TH)]:
-                st.markdown(f"#### {cat_title}")
-
-                rows_data = []
-                for s_name, start_col in sub_list:
-                    notes = []
-                    for k in range(10):
-                        n_val = ws.cell(row=s_row, column=start_col + (k * 2)).value
-                        d_val = ws.cell(row=s_row, column=start_col + (k * 2) + 1).value
-                        if n_val is not None and str(n_val).strip() != "":
-                            d_str = f" ({d_val})" if d_val else ""
-                            notes.append(f"{n_val}{d_str}")
-                            
-                    absences = []
-                    sub_nem = 0
-                    sub_mot = 0
-                    for k in range(30):
-                        a_val = ws.cell(row=s_row, column=start_col + 21 + k).value
-                        if a_val is not None and str(a_val).strip() != "":
-                            s_a = str(a_val).strip()
-                            absences.append(s_a)
-                            if s_a.endswith('m') or s_a.endswith('M'): sub_mot += 1
-                            else: sub_nem += 1
-                            
-                    sub_tot = sub_nem + sub_mot
-                    abs_str_formatted = f"{sub_tot} total ({sub_nem} nem. / {sub_mot} mot.) — Date: {', '.join(absences)}" if sub_tot > 0 else "Fără absențe (0)"
-
-                    sub_notes_float = []
-                    for k in range(10):
-                        nv = ws.cell(row=s_row, column=start_col + (k * 2)).value
-                        if nv is not None and str(nv).strip() != "":
-                            try:
-                                sub_notes_float.append(float(nv))
-                            except Exception:
-                                pass
-                    media_str = f"{(sum(sub_notes_float)/len(sub_notes_float)):.2f}" if sub_notes_float else "-"
-
-                    rows_data.append({
-                        "Disciplină / Modul": s_name,
-                        "Note Obtinute": ", ".join(notes) if notes else "Fără note înregistrate",
-                        "Absențe Înregistrate (Total / Nem / Mot)": abs_str_formatted,
-                        "Medie Actuală": media_str
-                    })
-                st.dataframe(rows_data, use_container_width=True, hide_index=True)
-
-            wb.close()
-        except Exception as ex:
-            st.error(f"Eroare la încărcarea fișei elevului: {ex}")
+        except Exception:
+            st.error("Situația școlară nu a putut fi citită sau identitatea elevului nu a putut fi confirmată.")
+        finally:
+            if wb is not None:
+                wb.close()
 
 st.markdown("---")
 st.caption("© 2026 Prof. Ec. Gherman Octavian-Theodor. Toate drepturile de autor rezervate.")
