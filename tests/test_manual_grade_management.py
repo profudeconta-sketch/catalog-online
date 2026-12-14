@@ -110,7 +110,7 @@ class GradeUITests(fixture.CatalogFixture):
         self._select_entry(1)
         self.app.selectbox[0].select(1).run()
         self.assertEqual(len(self.app.selectbox), 1)
-        self.assertIsNone(self.app.session_state.get("_manual_grade_editor"))
+        self.assertNotIn("_manual_grade_editor", self.app.session_state)
         self.assertFalse(self.app.text)
         self.assertTrue(self._row_button("delete").disabled)
         self._open("add", group=1)
