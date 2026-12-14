@@ -22,10 +22,18 @@ class TeacherLazyUIContract(unittest.TestCase):
     def test_all_existing_catalog_tabs_are_gated_by_active_state(self):
         s = self.source
         self.assertIn('key="catalog_active_section", on_change="rerun"', s)
-        for tab in ("tab1", "tab_absences", "tab_del", "tab4", "tab5",
+        for tab in ("tab_grades", "tab_absences", "tab4", "tab5",
                     "tab6", "tab7", "tab8", "tab9", "tab_photo"):
             self.assertIn(f"if {tab}.open:", s)
             self.assertIn(f"with {tab}:", s)
+
+    def test_grades_are_managed_in_one_tab(self):
+        begin = self.source.index("tab_grades, tab_absences")
+        end = self.source.index("elev_options =", begin)
+        tabs = self.source[begin:end]
+        self.assertIn('"📝 Gestiune Note"', tabs)
+        self.assertNotIn("Adăugare Notă", tabs)
+        self.assertNotIn("Ștergere Notă", tabs)
 
     def test_refresh_does_not_log_out_or_modify_primary_records(self):
         s = self.source
@@ -43,7 +51,7 @@ class TeacherLazyUIContract(unittest.TestCase):
     def test_inbox_actions_are_bound_to_current_source_and_revision(self):
         s = self.source
         begin = s.index("# Inbox global diriginte")
-        end = s.index("tab1, tab_absences, tab_del", begin)
+        end = s.index("tab_grades, tab_absences", begin)
         block = s[begin:end]
         self.assertIn("if _inbox_panel.open:", block)
         self.assertIn('str(item.get("revision",1))==str(_n.get("source_revision") or 1)', block)

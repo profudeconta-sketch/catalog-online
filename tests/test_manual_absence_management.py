@@ -13,6 +13,7 @@ import openpyxl
 from streamlit.testing.v1 import AppTest
 
 import manual_absence as ma
+import manual_catalog_storage as storage
 
 
 GENERAL, MODULE, TOTALS, GRADES = SHEETS = (
@@ -72,9 +73,11 @@ from zoneinfo import ZoneInfo
 import openpyxl
 import streamlit as st
 from manual_absence import (
-    AbsenceConflictError, AbsenceSaveError, apply_absence_change, catalog_revision,
-    load_absence_view, publish_absence_catalog, git_blob_sha,
+    AbsenceConflictError, AbsenceSaveError, apply_absence_change,
+    load_absence_view, publish_absence_catalog,
 )
+from manual_catalog_storage import CatalogConflictError, CatalogSaveError, catalog_revision, git_blob_sha
+from manual_grade import GRADE_SLOTS, apply_grade_change, load_grade_view
 
 selected_file = {str(path)!r}
 ELEVI = {STUDENTS!r}
@@ -86,6 +89,8 @@ MODULE_TH = {LAYOUT[MODULE]!r}
 def _measure_catalog_operation(label, fn):
     if label == "absence_list_index":
         st.session_state["index_reads"] = st.session_state.get("index_reads", 0) + 1
+    if label == "grade_list_index":
+        st.session_state["grade_index_reads"] = st.session_state.get("grade_index_reads", 0) + 1
     return fn()
 
 
@@ -103,21 +108,23 @@ def _publish_manual_absence(sha, content):
     st.session_state["published_sha"] = git_blob_sha(content)
 
 
+def _publish_manual_grade(sha, content):
+    _publish_manual_absence(sha, content)
+
+
 def sync_excel_from_private_repo():
     st.session_state["refreshed"] = True
     if st.session_state.get("remote_ahead"):
         wb = openpyxl.load_workbook(selected_file)
-        wb["Cultură Generală"].cell(row=9, column=29).value = "09.11"
+        if {scene!r} == "_render_manual_grades":
+            wb["Cultură Generală"].cell(row=9, column=8).value = 7
+        else:
+            wb["Cultură Generală"].cell(row=9, column=29).value = "09.11"
         wb.save(selected_file)
         wb.close()
     return True
-
-
-def push_to_github(file_path):
-    st.session_state["note_sync_attempts"] = st.session_state.get("note_sync_attempts", 0) + 1
-    return True
 """
-    names = (*APP_HELPERS, "_get_manual_absence_view", scene)
+    names = (*APP_HELPERS, "_get_manual_catalog_view", "_get_manual_absence_view", "_get_manual_grade_view", "_handle_manual_grade_change", "_render_manual_grade_editor", scene)
     functions = "\n\n".join(ast.unparse(FUNCTIONS[name]) for name in names)
     if apptest:
         # AppTest runs full scripts. Browser testing can use the native fragment rerun.
@@ -270,19 +277,6 @@ class ManualAbsenceUITests(CatalogFixture):
         self.assertTrue(self.app.error)
         self.assertFalse(self.app.button)
 
-    def test_grade_deletion_remains_available_and_does_not_delete_absences(self):
-        app = AppTest.from_string(_app_script(self.file, scene="_render_manual_delete"), default_timeout=10).run()
-        self.assertFalse(app.exception)
-        self.assertEqual(app.selectbox[2].options, ["Slot N1: Notă 8 din data 20.09", "Slot N2: Notă 10 din data 21.09"])
-        self.assertTrue(app.button[0].disabled)
-        app.selectbox[2].select((0, 8, "20.09")).run()
-        app.button[0].click().run()
-        self.assertFalse(app.exception)
-        self.assertEqual(cell_values(self.file, GENERAL, 8, 9, 10, 11, 29),
-                         (None, None, 10, "21.09", "21.09"))
-        self.assertEqual(app.session_state["note_sync_attempts"], 1)
-
-
 class AbsenceStorageTests(CatalogFixture):
     @staticmethod
     def resolve(wb, student):
@@ -325,7 +319,7 @@ class AbsenceStorageTests(CatalogFixture):
 
     def test_private_ack_precedes_atomic_local_replacement(self):
         def publish(expected_sha, content):
-            self.assertEqual(expected_sha, ma.git_blob_sha(self.original))
+            self.assertEqual(expected_sha, storage.git_blob_sha(self.original))
             self.assertEqual(self.file.read_bytes(), self.original)
             self.assertEqual(self.file.with_suffix(".xlsx.absence.bak").read_bytes(), self.original)
             candidate = openpyxl.load_workbook(io.BytesIO(content))
@@ -335,8 +329,8 @@ class AbsenceStorageTests(CatalogFixture):
                 candidate.close()
 
         result = self.change(publish=publish)
-        self.assertEqual(result.view.revision, ma.catalog_revision(self.file))
-        self.assertEqual(result.view.sha, ma.git_blob_sha(self.file.read_bytes()))
+        self.assertEqual(result.view.revision, storage.catalog_revision(self.file))
+        self.assertEqual(result.view.sha, storage.git_blob_sha(self.file.read_bytes()))
         self.assertEqual(cell_values(self.file, GENERAL, 29), ("21.09m",))
 
     def test_native_excel_date_keeps_original_year_when_motivated(self):
@@ -347,24 +341,24 @@ class AbsenceStorageTests(CatalogFixture):
 
 class AbsencePrivateApiTests(unittest.TestCase):
     def test_one_put_to_private_repo_with_exact_expected_blob_sha(self):
-        with patch.object(ma.urllib.request, "urlopen") as request:
+        with patch.object(storage.urllib.request, "urlopen") as request:
             request.return_value.__enter__.return_value.status = 200
             ma.publish_absence_catalog("fake-token", "old-sha", b"workbook")
         request.assert_called_once()
         req = request.call_args.args[0]
         self.assertEqual(req.get_method(), "PUT")
-        self.assertEqual(req.full_url, ma.CATALOG_URL)
+        self.assertEqual(req.full_url, storage.CATALOG_URL)
         self.assertIn("/catalog-online-date-private/", req.full_url)
         body = json.loads(req.data)
         self.assertEqual((body["sha"], body["branch"], body["content"]), ("old-sha", "main", "d29ya2Jvb2s="))
 
     def test_conflict_timeout_and_rejection_are_not_retried(self):
         for raised, expected in (
-            (urllib.error.HTTPError(ma.CATALOG_URL, 409, "conflict", {}, None), ma.AbsenceConflictError),
-            (urllib.error.HTTPError(ma.CATALOG_URL, 403, "forbidden", {}, None), ma.AbsenceSaveError),
+            (urllib.error.HTTPError(storage.CATALOG_URL, 409, "conflict", {}, None), ma.AbsenceConflictError),
+            (urllib.error.HTTPError(storage.CATALOG_URL, 403, "forbidden", {}, None), ma.AbsenceSaveError),
             (TimeoutError(), ma.AbsenceSaveError),
         ):
-            with self.subTest(raised=raised), patch.object(ma.urllib.request, "urlopen", side_effect=raised) as request:
+            with self.subTest(raised=raised), patch.object(storage.urllib.request, "urlopen", side_effect=raised) as request:
                 with self.assertRaises(expected):
                     ma.publish_absence_catalog("fake-token", "old-sha", b"workbook")
                 request.assert_called_once()

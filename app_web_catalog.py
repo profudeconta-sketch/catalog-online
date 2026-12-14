@@ -52,9 +52,11 @@ from notification_storage import RECIPIENT_PARENT, RECIPIENT_TEACHER, ensure_not
 from whatsapp_delivery import normalize_ro_phone, whatsapp_link
 from student_profile_pdf import append_student_profile_pdf, find_student_profile
 from manual_absence import (
-    AbsenceConflictError, AbsenceSaveError, apply_absence_change, catalog_revision,
+    AbsenceConflictError, AbsenceSaveError, apply_absence_change,
     load_absence_view, publish_absence_catalog,
 )
+from manual_catalog_storage import CatalogConflictError, CatalogSaveError, catalog_revision
+from manual_grade import GRADE_SLOTS, apply_grade_change, load_grade_view, publish_grade_catalog
 from openpyxl.formula.translate import Translator
 from catalog_photo_import import (
     PhotoImportError, ImportProposal, safe_zip_images, pair_catalog_images,
@@ -2185,10 +2187,9 @@ try:
 except DocumentStorageError as _inbox_error:
     st.warning(f"Inbox-ul nu a putut fi sincronizat în siguranță: {_inbox_error}")
 
-tab1, tab_absences, tab_del, tab4, tab5, tab6, tab7, tab8, tab9, tab_photo = st.tabs([
-    "➕ Adăugare Notă",
+tab_grades, tab_absences, tab4, tab5, tab6, tab7, tab8, tab9, tab_photo = st.tabs([
+    "📝 Gestiune Note",
     "📋 Gestiune absențe",
-    "🗑️ Ștergere Notă",
     "📊 Fișă Elev",
     "📈 Centralizator Clasă",
     "📋 Raport Diriginte",
@@ -2700,105 +2701,230 @@ def _restore_manual_backup(path, backup):
     if backup and os.path.exists(backup):
         shutil.copy2(backup, path)
 
-def _get_manual_absence_view(file_path):
+def _get_manual_catalog_view(file_path, cache_key, operation, loader):
     revision = catalog_revision(file_path)
-    cached = st.session_state.get("_manual_absence_view")
+    cached = st.session_state.get(cache_key)
     if cached is not None and cached[0] == file_path and cached[1].revision == revision:
         return cached[1]
     layout = {"Cultură Generală": DISCIPLINE_CG, "Module Tehnologice": MODULE_TH}
     view = _measure_catalog_operation(
-        "absence_list_index", lambda: load_absence_view(file_path, ELEVI, layout, resolve_student_row),
+        f"{operation}_list_index", lambda: loader(file_path, ELEVI, layout, resolve_student_row),
     )
-    st.session_state["_manual_absence_view"] = (file_path, view)
+    st.session_state[cache_key] = (file_path, view)
     return view
 
 
-def _publish_manual_absence(expected_sha, content):
+def _get_manual_absence_view(file_path):
+    return _get_manual_catalog_view(file_path, "_manual_absence_view", "absence", load_absence_view)
+
+
+def _get_manual_grade_view(file_path):
+    return _get_manual_catalog_view(file_path, "_manual_grade_view", "grade", load_grade_view)
+
+
+def _manual_catalog_token():
     token = os.environ.get("GITHUB_TOKEN") or ""
     if not token:
         try:
             token = str(st.secrets["GITHUB_TOKEN"])
         except Exception:
             pass
-    publish_absence_catalog(token, expected_sha, content)
+    return token
 
 
-# --- TAB 1: NOTĂ ---
-if tab1.open:
-    with tab1:
+def _publish_manual_absence(expected_sha, content):
+    publish_absence_catalog(_manual_catalog_token(), expected_sha, content)
+
+
+def _publish_manual_grade(expected_sha, content):
+    publish_grade_catalog(_manual_catalog_token(), expected_sha, content)
+
+
+def _handle_manual_grade_change(
+    file_path, view, student, category, subject, start_col, action, *,
+    value_key=None, date_key=None, entry=None,
+):
+    """Save in the widget callback so the fragment renders the updated list once."""
+    cache_key = "_manual_grade_view"
+
+    def feedback(level, message):
+        st.session_state["_manual_grade_feedback"] = (category, start_col, level, message)
+    try:
+        adding = action == "add"
+        grade = st.session_state.get(value_key) if adding else None
+        date = _normalize_manual_ddmm(st.session_state.get(date_key)) if adding else None
+        result = _measure_catalog_operation(
+            f"grade_{action}_action",
+            lambda: apply_grade_change(
+                file_path, view, student, category, start_col, action,
+                grade=grade, date=date, entry=entry,
+                resolve_row=resolve_student_row, recalculate=update_excel_computed_values,
+                publish=_publish_manual_grade, measure=_measure_catalog_operation,
+            ),
+        )
+    except CatalogConflictError as ex:
+        st.session_state.pop(cache_key, None)
+        refreshed = _measure_catalog_operation("grade_conflict_sync", sync_excel_from_private_repo)
+        message = str(ex) if refreshed else "Catalogul s-a schimbat și lista nu a putut fi actualizată. Reîncarcă pagina înainte de a reîncerca."
+        feedback("warning", message)
+        return
+    except (ValueError, CatalogSaveError) as ex:
+        feedback("error", str(ex))
+        return
+    except (OSError, RuntimeError):
+        feedback("error", "Salvarea nu a fost confirmată. Reîncarcă pagina înainte de a reîncerca.")
+        return
+
+    if adding:
+        # A fresh widget clears the browser's form value after a confirmed save.
+        st.session_state["_manual_grade_entry_epoch"] = st.session_state.get("_manual_grade_entry_epoch", 0) + 1
+    if result.view is None:
+        st.session_state.pop(cache_key, None)
+        if not _measure_catalog_operation("grade_local_refresh", sync_excel_from_private_repo):
+            feedback("success", "Modificarea a fost salvată în catalogul privat. Reîncarcă pagina pentru a actualiza lista.")
+            return
+    else:
+        st.session_state[cache_key] = (file_path, result.view)
+    verb = "adăugată" if adding else "ștearsă"
+    shown_date = f" din {result.entry.date}" if result.entry.date else ""
+    feedback("success", f"Nota {result.entry.grade}{shown_date} a fost {verb} și sincronizată pentru {student[1]} la {subject}.")
+
+
+def _render_manual_grade_editor(action, row_key, action_context, entries):
+    _, _, _, _, subject, _ = action_context
+    with st.container(border=True, key=f"grade_editor_{row_key}"):
+        if action == "add":
+            if len(entries) >= GRADE_SLOTS:
+                st.caption(f"Toate cele {GRADE_SLOTS} de sloturi pentru note sunt ocupate.")
+                return
+            epoch = st.session_state.get("_manual_grade_entry_epoch", 0)
+            value_key, date_key = f"grade_value_{row_key}_{epoch}", f"grade_date_{row_key}"
+            st.caption(f"Adaugă o notă la {subject}")
+            with st.form(key=f"grade_form_{row_key}", border=False):
+                note_col, date_col = st.columns(2)
+                with note_col:
+                    st.number_input("Nota (1–10)", min_value=1, max_value=10, step=1,
+                                    value=None, placeholder="Introdu nota", key=value_key)
+                with date_col:
+                    st.text_input("Data notei (ZZ.LL)",
+                                  value=datetime.datetime.now(ZoneInfo("Europe/Bucharest")).strftime("%d.%m"),
+                                  key=date_key)
+                st.form_submit_button(
+                    "Salvează nota", type="primary",
+                    on_click=_handle_manual_grade_change, args=(*action_context, "add"),
+                    kwargs={"value_key": value_key, "date_key": date_key},
+                )
+        elif action == "delete":
+            options = tuple(item for item in entries if item.can_delete)
+            if not options:
+                st.caption("Nu mai există note care pot fi șterse la această disciplină sau la acest modul.")
+                return
+
+            def label(item):
+                return f"Nota {item.grade} · {item.date or 'fără dată'} (N{item.slot})"
+
+            signature = hashlib.sha256(repr(options).encode("utf-8")).hexdigest()
+            list_key = f"{row_key}_{signature}"
+            entry = st.selectbox(
+                f"Alege nota de șters la {subject}", options, index=None,
+                format_func=label, placeholder="Selectează nota", key=f"grade_entry_{list_key}",
+            )
+            st.button(
+                "Confirmă ștergerea", type="primary", disabled=entry is None,
+                key=f"grade_delete_{list_key}_{entry.slot if entry else 0}",
+                on_click=_handle_manual_grade_change, args=(*action_context, "delete"),
+                kwargs={"entry": entry},
+            )
+
+
+# --- GESTIUNE NOTE ---
+if tab_grades.open:
+    with tab_grades:
         @st.fragment
         @_timed_catalog_call("grade_fragment_render")
-        def _render_manual_grade():
-            st.subheader("Adăugare Notă Nouă (Sloturi N1 - N10)")
-            col1, col2 = st.columns(2)
-            with col1:
-                elev_idx_n = st.selectbox("Selectează Elevul:", range(len(ELEVI)), format_func=lambda i: elev_options[i], key="elev_n")
-                cat_n = st.radio("Categorie Disciplină:", ["Cultură Generală", "Module Tehnologice"], key="cat_n")
-            with col2:
-                materii = [d[0] for d in DISCIPLINE_CG] if cat_n == "Cultură Generală" else [m[0] for m in MODULE_TH]
-                mat_idx_n = st.selectbox("Selectează Disciplina / Modulul:", range(len(materii)), format_func=lambda i: materii[i], key="mat_n")
-                nota_val = st.number_input("Notă (1 - 10):", min_value=1, max_value=10, value=10, step=1)
-                data_nota = st.text_input("Data Notei (DD.MM):", value=datetime.datetime.now().strftime("%d.%m"), key="data_n")
-                
-            if st.button("💾 Salvează Nota în Catalog", type="primary", use_container_width=True):
-                _manual_action_started = time.perf_counter()
-                if not os.path.exists(selected_file):
-                    st.error(f"Fișierul {selected_file} nu există!")
+        def _render_manual_grades():
+            st.subheader("Gestiune Note")
+            feedback = st.session_state.pop("_manual_grade_feedback", None)
+
+            def show_feedback(message):
+                _, _, level, wording = message
+                {"success": st.success, "warning": st.warning, "error": st.error}[level](wording)
+
+            def toggle_editor(row_key, action):
+                target = (row_key, action)
+                if st.session_state.get("_manual_grade_editor") == target:
+                    st.session_state.pop("_manual_grade_editor", None)
                 else:
-                    backup = None
-                    wb = None
-                    try:
-                        data_nota = _normalize_manual_ddmm(data_nota)
-                        backup = selected_file + ".manual.bak"
-                        _measure_catalog_operation("grade_backup", lambda: shutil.copy2(selected_file, backup))
-                        wb = _measure_catalog_operation("grade_workbook_open", lambda: openpyxl.load_workbook(selected_file))
-                        sheet_name = "Cultură Generală" if cat_n == "Cultură Generală" else "Module Tehnologice"
-                        ws = wb[sheet_name]
-                        student_row = resolve_student_row(wb, ELEVI[elev_idx_n])
-                        start_col = DISCIPLINE_CG[mat_idx_n][1] if cat_n == "Cultură Generală" else MODULE_TH[mat_idx_n][1]
-                        
-                        slot_found = False
-                        for k in range(10):
-                            n_col = start_col + (k * 2)
-                            d_col = n_col + 1
-                            cell_n = ws.cell(row=student_row, column=n_col)
-                            cell_d = ws.cell(row=student_row, column=d_col)
-                            existing_date = str(cell_d.value or "").strip()
-                            if existing_date == data_nota:
-                                if str(cell_n.value).strip() == str(int(nota_val)):
-                                    raise ValueError(f"Nota {nota_val} din {data_nota} există deja; nu a fost duplicată.")
-                                raise ValueError(f"Există deja nota {cell_n.value} în data {data_nota}; salvarea este blocată.")
-                            if cell_n.value is None or str(cell_n.value).strip() == "":
-                                cell_n.value = int(nota_val)
-                                cell_d.value = str(data_nota)
-                                cell_d.number_format = '@'
-                                slot_found = True
-                                slot_num = k + 1
-                                break
-                        if slot_found:
-                            if not update_excel_computed_values(selected_file, workbook=wb):
-                                _restore_manual_backup(selected_file, backup)
-                                raise RuntimeError("Recalcularea a eșuat; modificarea a fost anulată.")
-                            if push_to_github(selected_file):
-                                st.success(f"✅ Notă salvată și sincronizată: {nota_val} pe {data_nota} la {materii[mat_idx_n]} (Slot N{slot_num}) pentru {ELEVI[elev_idx_n][1]}")
-                                print(f"[catalog-performance] grade_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
-                                st.rerun(scope="fragment")
+                    st.session_state["_manual_grade_editor"] = target
+
+            student_idx = st.selectbox(
+                "Selectează elevul", range(len(ELEVI)), format_func=lambda i: elev_options[i],
+                key="grade_student", on_change=st.session_state.pop, args=("_manual_grade_editor", None),
+            )
+            if student_idx is None:
+                return
+            student = ELEVI[student_idx]
+            layout = (("Cultură Generală", DISCIPLINE_CG), ("Module Tehnologice", MODULE_TH))
+            try:
+                view = _get_manual_grade_view(selected_file)
+                rows = [
+                    (category, [(subject, col, view.for_subject(student, category, col)) for subject, col in subjects])
+                    for category, subjects in layout
+                ]
+            except Exception:
+                if feedback:
+                    show_feedback(feedback)
+                st.error("Notele nu au putut fi citite sau identitatea elevului nu a putut fi verificată. Salvarea nu este disponibilă.")
+                return
+
+            st.caption("Notele sunt afișate cu data între paranteze. Pentru adăugare sau ștergere, folosește butonul din dreptul disciplinei.")
+            active_editor = st.session_state.get("_manual_grade_editor")
+            for group, (category, subjects) in enumerate(rows):
+                st.markdown(f"### {category}")
+                for subject, start_col, entries in subjects:
+                    context = (student_idx, str(student[3]).strip(), category, start_col)
+                    row_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
+                    row_id = f"{group}_{start_col}"
+                    can_add = len(entries) < GRADE_SLOTS
+                    can_delete = any(e.can_delete for e in entries)
+                    with st.container(key=f"grade_row_{row_id}"):
+                        title_col, grades_col, add_col, delete_col = st.columns(
+                            [2.7, 4.7, 1.3, 1.3], gap="small", vertical_alignment="center",
+                        )
+                        with title_col:
+                            st.markdown(f"**{subject}**")
+                        with grades_col:
+                            if entries:
+                                st.text("  ·  ".join(f"{e.grade} ({e.date or 'fără dată'})" for e in entries), width="stretch")
                             else:
-                                _restore_manual_backup(selected_file, backup)
-                                raise RuntimeError("Sincronizarea privată a eșuat; modificarea locală a fost anulată.")
-                        else:
-                            st.error("❌ Toate cele 10 sloturi de note sunt pline pentru această disciplină!")
-                        wb.close()
-                    except Exception as ex:
-                        if wb is not None:
-                            try: wb.close()
-                            except Exception: pass
-                        _restore_manual_backup(selected_file, backup)
-                        st.error(f"Eroare la salvare: {ex}")
-    
-    
-        _render_manual_grade()
-    
+                                st.caption("Nicio notă")
+                        with add_col:
+                            st.button(
+                                "➕ Adaugă", key=f"grade_open_add_{row_id}_{row_key}",
+                                width="stretch", help=f"Adaugă o notă la {subject}",
+                                disabled=not can_add,
+                                on_click=toggle_editor, args=(row_key, "add"),
+                                type="primary" if active_editor == (row_key, "add") else "secondary",
+                            )
+                        with delete_col:
+                            st.button(
+                                "🗑️ Șterge", key=f"grade_open_delete_{row_id}_{row_key}",
+                                width="stretch", help=f"Șterge o notă la {subject}",
+                                disabled=not can_delete,
+                                on_click=toggle_editor, args=(row_key, "delete"),
+                                type="primary" if active_editor == (row_key, "delete") else "secondary",
+                            )
+                        if feedback and feedback[:2] == (category, start_col):
+                            show_feedback(feedback)
+                        if active_editor and active_editor[0] == row_key:
+                            action = active_editor[1]
+                            if (action == "add" and can_add) or (action == "delete" and can_delete):
+                                action_context = (selected_file, view, student, category, subject, start_col)
+                                _render_manual_grade_editor(action, row_key, action_context, entries)
+
+        _render_manual_grades()
+
+
 # --- GESTIUNE ABSENȚE ---
 if tab_absences.open:
     with tab_absences:
@@ -2919,89 +3045,6 @@ if tab_absences.open:
             st.rerun(scope="fragment")
 
         _render_manual_absences()
-
-# --- ȘTERGERE NOTĂ ---
-if tab_del.open:
-    with tab_del:
-        @st.fragment
-        @_timed_catalog_call("delete_fragment_render")
-        def _render_manual_delete():
-            st.subheader("🗑️ Ștergere Notă")
-            col1, col2 = st.columns(2)
-            with col1:
-                elev_idx_del = st.selectbox("Selectează Elevul:", range(len(ELEVI)), format_func=lambda i: elev_options[i], key="elev_del")
-                cat_del = st.radio("Categorie Disciplină:", ["Cultură Generală", "Module Tehnologice"], key="cat_del")
-            with col2:
-                subjects = DISCIPLINE_CG if cat_del == "Cultură Generală" else MODULE_TH
-                mat_idx_del = st.selectbox("Selectează Disciplina / Modulul:", range(len(subjects)),
-                                           format_func=lambda i: subjects[i][0], key=f"mat_del_{cat_del}")
-                student = ELEVI[elev_idx_del]
-                subject, start_col = subjects[mat_idx_del]
-                options = []
-                try:
-                    wb = openpyxl.load_workbook(selected_file, data_only=True)
-                    try:
-                        ws = wb[cat_del]
-                        row = resolve_student_row(wb, student)
-                        for slot in range(10):
-                            col = start_col + slot * 2
-                            note = ws.cell(row=row, column=col).value
-                            if note is not None and str(note).strip() != "":
-                                options.append((slot, note, ws.cell(row=row, column=col + 1).value))
-                    finally:
-                        wb.close()
-                except Exception as ex:
-                    st.error(f"Eroare la citire: {ex}")
-                    return
-
-                if not options:
-                    st.info(f"Nu există nicio notă înregistrată pentru elevul selectat la {subject}.")
-                    return
-
-                def label(item):
-                    slot, note, note_date = item
-                    return f"Slot N{slot + 1}: Notă {note}" + (f" din data {note_date}" if note_date else "")
-
-                context = (student[3], cat_del, start_col, options)
-                selector_key = hashlib.sha256(repr(context).encode("utf-8")).hexdigest()
-                selected = st.selectbox("Selectează Nota de șters:", options, format_func=label,
-                                        index=None, key=f"note_del_{selector_key}")
-                if not st.button("🗑️ Șterge Nota Selectată", type="primary", use_container_width=True,
-                                 disabled=selected is None, key=f"note_del_button_{selector_key}"):
-                    return
-
-                _manual_action_started = time.perf_counter()
-                backup = None
-                wb = None
-                try:
-                    wb = _measure_catalog_operation("delete_write_workbook_open", lambda: openpyxl.load_workbook(selected_file))
-                    ws = wb[cat_del]
-                    row = resolve_student_row(wb, student)
-                    slot = selected[0]
-                    col = start_col + slot * 2
-                    if (slot, ws.cell(row=row, column=col).value, ws.cell(row=row, column=col + 1).value) != selected:
-                        raise RuntimeError("Nota s-a modificat între selectare și ștergere. Operația a fost blocată.")
-                    backup_path = selected_file + ".manual.bak"
-                    _measure_catalog_operation("delete_backup", lambda: shutil.copy2(selected_file, backup_path))
-                    backup = backup_path
-                    ws.cell(row=row, column=col).value = None
-                    ws.cell(row=row, column=col + 1).value = None
-                    if not update_excel_computed_values(selected_file, workbook=wb):
-                        raise RuntimeError("Recalcularea a eșuat; ștergerea a fost anulată.")
-                    if not push_to_github(selected_file):
-                        raise RuntimeError("Sincronizarea privată a eșuat; ștergerea locală a fost anulată.")
-                    st.toast(f"{label(selected)} a fost ștearsă și sincronizată.")
-                    print(f"[catalog-performance] delete_action_before_rerun: {time.perf_counter() - _manual_action_started:.3f}s", flush=True)
-                    st.rerun(scope="fragment")
-                except Exception as ex:
-                    _restore_manual_backup(selected_file, backup)
-                    st.error(f"Eroare la ștergere: {ex}")
-                finally:
-                    if wb is not None:
-                        wb.close()
-
-        _render_manual_delete()
-
 
 def generate_parent_access_pdf(elev_idx, file_path):
     """Generează în memorie fișa individuală de acces pentru părintele/reprezentantul legal."""
