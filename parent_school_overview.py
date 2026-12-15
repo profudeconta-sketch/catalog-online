@@ -76,16 +76,21 @@ class Indicator:
 
 
 def registered_scholarship(record):
-    """Report only confirmed award flags already maintained by Gestiune elevi."""
-    medical = record.get("bursa_medicala") is True
-    income = record.get("bursa_venit") is True
-    if medical and income:
-        return "Bursă socială (criterii medical și de venit bifate)"
-    if medical:
-        return "Bursă socială medicală"
-    if income:
-        return "Bursă socială pe bază de venit"
-    return None
+    """Use the existing social scholarship criteria marked in Gestiune elevi."""
+    options = (
+        ("bursa_medicala", "medicală", "medical"),
+        ("bursa_venit", "pe bază de venit", "de venit"),
+        ("orfan", "pentru elev orfan", "elev orfan"),
+        ("plasament", "pentru elev aflat în plasament", "plasament"),
+    )
+    selected = [(label, criterion) for key, label, criterion in options if record.get(key) is True]
+    if not selected:
+        return None
+    if len(selected) == 1:
+        return f"Bursă socială {selected[0][0]}"
+    criteria = [criterion for _, criterion in selected]
+    combined = ", ".join(criteria[:-1]) + f" și {criteria[-1]}"
+    return f"Bursă socială ({combined})"
 
 
 def read_subject_overview(wb, row, layout):
@@ -213,7 +218,7 @@ def build_indicators(subjects, *, today, scholarship, catalog_confirmed, scholar
             message = "Elevul nu are statut activ." if not active else "Catalogul sau bursa bifată nu au putut fi verificate."
             monthly.append(Indicator(title, "gray", "—", f"{role.capitalize()}. {message}"))
         elif scholarship is None:
-            monthly.append(Indicator(title, "gray", "—", f"{role.capitalize()}. Nicio bursă bifată în evidența disponibilă."))
+            monthly.append(Indicator(title, "gray", "—", f"{role.capitalize()}. Nicio bursă socială bifată în evidența disponibilă."))
         elif not _in_school_year(month):
             monthly.append(Indicator(title, "gray", "—", f"{role.capitalize()}. Luna nu aparține anului școlar afișat."))
         else:
@@ -245,16 +250,20 @@ def _badge(level):
     return f'<span class="po-badge po-{level}"><span class="po-led" aria-hidden="true"></span>{_STATUS[level]}</span>'
 
 
-def indicators_html(indicators):
+def indicators_html(indicators, *, ces_support=False):
     cards = []
     for item in indicators:
         cards.append(
             f'<article class="po-panel po-indicator"><h4>{escape(item.title)}</h4>{_badge(item.level)}'
             f'<strong class="po-reading">{escape(item.reading)}</strong><p>{escape(item.detail)}</p></article>'
         )
+    ces_info = (
+        '<p class="po-note"><strong>Sprijin CES înregistrat.</strong> Drepturile CES au reguli proprii de acordare.</p>'
+        if ces_support else ""
+    )
     return (
         _STYLE + '<section class="po" aria-label="Avertizări pentru absențe">'
-        '<h3>Avertizări pentru absențe</h3><div class="po-indicators">' + "".join(cards) + '</div>'
+        '<h3>Avertizări pentru absențe</h3>' + ces_info + '<div class="po-indicators">' + "".join(cards) + '</div>'
         '<p class="po-note">Semafoarele folosesc numai absențele nemotivate. Cele două criterii de purtare '
         'sunt alternative. Tipul bursei este cel bifat în evidența curentă din Gestiune elevi. '
         'Motivarea poate schimba situația unei luni. Portalul nu modifică nota la purtare și nu confirmă '

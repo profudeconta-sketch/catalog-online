@@ -3807,10 +3807,13 @@ if tab7.open:
                     st.markdown("#### 4. 🩺 Situații Speciale, Burse & CES (Bife)")
                     b1, b2, b3 = st.columns(3)
                     with b1:
-                        e_ces = st.checkbox("Elev cu Cerințe Educaționale Speciale (CES)", value=st_curr.get("ces", False))
-                        e_orfan = st.checkbox("Elev Orfan", value=st_curr.get("orfan", False))
+                        e_ces = st.checkbox(
+                            "Bursă pentru Elev cu Cerințe Educaționale Speciale (CES)",
+                            value=st_curr.get("ces", False), help="Apare în portal ca sprijin CES.",
+                        )
+                        e_orfan = st.checkbox("Bursă pentru Elev Orfan", value=st_curr.get("orfan", False))
                     with b2:
-                        e_plas = st.checkbox("Elev aflat în Plasament", value=st_curr.get("plasament", False))
+                        e_plas = st.checkbox("Bursă Elev aflat în Plasament", value=st_curr.get("plasament", False))
                         e_bmed = st.checkbox("Bursă Socială Medicală", value=st_curr.get("bursa_medicala", False))
                     with b3:
                         e_bven = st.checkbox("Bursă Socială pe bază de Venit", value=st_curr.get("bursa_venit", False))
