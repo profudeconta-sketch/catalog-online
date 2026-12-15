@@ -306,6 +306,7 @@ def get_current_elevi_parinti():
                             str(d.get("pin", "1234")),
                             str(d.get("status_scolar", "ACTIV")).upper(),
                             registered_scholarship(d),
+                            d.get("ces") is True,
                         ))
                     return elevi_list
         except Exception:
@@ -530,10 +531,12 @@ def _render_parent_school_situation(wb, student, *, status, catalog_confirmed, s
 
     active = status not in ("TRANSFERAT", "RETRAS")
     scholarship = student[6] if len(student) > 6 else None
-    st.html(indicators_html(build_indicators(
+    ces_support = scholarship_confirmed and active and len(student) > 7 and student[7]
+    indicators = build_indicators(
         subjects, today=today, scholarship=scholarship, catalog_confirmed=catalog_confirmed,
         scholarship_confirmed=scholarship_confirmed, active=active,
-    )))
+    )
+    st.html(indicators_html(indicators, ces_support=ces_support))
     st.html(subjects_html(subjects, show_indicators=catalog_confirmed and active))
 
     st.markdown("#### 🧭 Note la purtare — cele 5 intervale de cursuri")

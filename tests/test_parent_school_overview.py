@@ -74,16 +74,32 @@ class IndicatorTests(unittest.TestCase):
         self.assertEqual((last.title, last.level), ("Bursă · Decembrie 2026", "red"))
         self.assertEqual((current.title, current.reading), ("Bursă · Ianuarie 2027", "9 / 10 nemotivate"))
 
-    def test_no_scholarship_guessed_from_ces_or_other_status(self):
-        self.assertIsNone(po.registered_scholarship({"ces": True, "orfan": True, "plasament": True}))
-        self.assertIsNone(po.registered_scholarship({"bursa_medicala": "False"}))
+    def test_existing_flags_identify_social_scholarships(self):
+        self.assertIsNone(po.registered_scholarship({"ces": True}))
+        self.assertIsNone(po.registered_scholarship({"bursa_medicala": "False", "orfan": "False", "plasament": False}))
         self.assertEqual(po.registered_scholarship({"bursa_venit": True}), "Bursă socială pe bază de venit")
         self.assertEqual(po.registered_scholarship({"bursa_medicala": True}), "Bursă socială medicală")
         self.assertIn("medical și de venit", po.registered_scholarship({"bursa_medicala": True, "bursa_venit": True}))
-        year, _, last, current = indicators([subject(dates=[ABS_DATE] * 20)], scholarship=None)
+        for key, label in (("orfan", "pentru elev orfan"), ("plasament", "pentru elev aflat în plasament")):
+            with self.subTest(key=key):
+                scholarship = po.registered_scholarship({key: True})
+                self.assertEqual(scholarship, f"Bursă socială {label}")
+                _, _, previous, current = indicators(
+                    [subject(dates=[ABS_DATE] * 10 + ["08.12"] * 9)], scholarship=scholarship,
+                )
+                self.assertIn(label, previous.detail)
+                self.assertEqual((previous.level, current.level), ("red", "orange"))
+        combined = po.registered_scholarship({"orfan": True, "plasament": True, "ces": True})
+        self.assertEqual(combined, "Bursă socială (elev orfan și plasament)")
+
+    def test_ces_support_displays_without_monthly_social_scholarship_cutoff(self):
+        year, individual, last, current = indicators([subject(dates=[ABS_DATE] * 20)], scholarship=None)
         self.assertEqual(year.level, "red")
         self.assertEqual((last.level, current.level), ("gray", "gray"))
         self.assertNotIn("nu se acordă", last.detail)
+        html = po.indicators_html((year, individual, last, current), ces_support=True)
+        self.assertIn("Sprijin CES înregistrat", html)
+        self.assertNotIn("Sprijin CES înregistrat", po.indicators_html((year, individual, last, current)))
 
     def test_unverified_or_archived_data_cannot_report_actionable_outcomes(self):
         subjects = [subject(dates=[ABS_DATE] * 20)]
@@ -159,8 +175,8 @@ class ViewTests(unittest.TestCase):
         extracts = [node for node in parsed.body if isinstance(node, ast.FunctionDef)
                     and node.name in ("resolve_student_row", "safe_float_str", "_render_parent_school_situation")]
         portal = Mock()
-        student = (1, "FAKE A", 1, "FAKE/A", "0000", "ACTIV", "Bursă socială medicală")
-        other = (2, "FAKE B", 2, "FAKE/B", "0000", "ACTIV", "Bursă socială pe bază de venit")
+        student = (1, "FAKE A", 1, "FAKE/A", "0000", "ACTIV", "Bursă socială pentru elev orfan", True)
+        other = (2, "FAKE B", 2, "FAKE/B", "0000", "ACTIV", "Bursă socială pe bază de venit", False)
         ns = {
             "st": portal, "YEAR_START": po.YEAR_START, "ELEVI": [student, other], "DISCIPLINE_CG": self.layout[0][1],
             "MODULE_TH": self.layout[1][1], "read_subject_overview": po.read_subject_overview,
@@ -176,12 +192,19 @@ class ViewTests(unittest.TestCase):
             ns["_render_parent_school_situation"](self.wb, student, status="ACTIV", catalog_confirmed=True,
                                                  scholarship_confirmed=True, today=TODAY)
         alerts, details = [call.args[0] for call in portal.html.call_args_list]
-        self.assertIn("Bursă socială medicală", alerts)
+        self.assertIn("Bursă socială pentru elev orfan", alerts)
+        self.assertIn("Sprijin CES înregistrat", alerts)
         self.assertNotIn("pe bază de venit", alerts)
         self.assertIn("20.09.2026", details)
         self.assertNotIn("31.10", details)
         self.assertNotIn("FAKE B", alerts + details)
         ns["conduct_interval_rows"].assert_called_once_with(ns["fetch_private_conduct_registry"].return_value, "FAKE/A")
+        portal.html.reset_mock()
+        ns["_render_parent_school_situation"](self.wb, other, status="ACTIV", catalog_confirmed=True,
+                                              scholarship_confirmed=True, today=TODAY)
+        other_alerts = portal.html.call_args_list[0].args[0]
+        self.assertNotIn("Sprijin CES înregistrat", other_alerts)
+        self.assertNotIn("pentru elev orfan", other_alerts)
 
 
 if __name__ == "__main__":
