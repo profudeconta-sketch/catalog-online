@@ -23,7 +23,12 @@ import io
 import shutil
 import time
 import copy
-from document_storage import DocumentStorageError, build_document_record, get_parent_excuse_for_document, list_student_documents, load_registry, normalize_student_key, parent_excuse_usage, read_registered_document, read_registered_document_by_student_key, store_new_document
+from document_storage import (
+    PARENT_EXCUSE_DAILY_LIMIT, DocumentStorageError, build_document_record,
+    get_parent_excuse_for_document, list_student_documents, load_parent_excuse_registry,
+    load_registry, normalize_student_key, parent_excuse_usage, read_registered_document,
+    read_registered_document_by_student_key, store_new_document,
+)
 from conduct_storage import ConductStorageError, conduct_grades_for_student, load_conduct_registry, save_conduct_grade
 from conduct_view import ConductViewError, CONDUCT_ANNUAL_NOTICE, conduct_interval_rows, fetch_private_conduct_registry
 from conduct_council_report_pdf import ConductReportError, generate_conduct_council_pdf
@@ -2084,6 +2089,13 @@ try:
                     if st.session_state.get("_inbox_document_open") == _n["id"]:
                         try:
                             _doc_record,_doc_content=read_registered_document_by_student_key(_student_key,_source_id)
+                            if _doc_record.get("category") == "MOTIVARE_PARINTE":
+                                _rm = _student_rm_pg_by_key.get(_student_key)
+                                _excuse = get_parent_excuse_for_document(_rm, _source_id) if _rm else None
+                                if _excuse and _excuse.get("status") == "ANULAT":
+                                    st.warning("Cerere anulată. PDF-ul este păstrat doar pentru istoric.")
+                                elif not _excuse or _excuse.get("status") != "TRANSMIS":
+                                    st.warning("Înregistrarea motivării nu este confirmată. Verificați în Documente.")
                             _mime=_doc_record.get("mime_type") or "application/octet-stream"
                             _filename=_doc_record.get("original_filename") or f"document_{_source_id}"
                             if st.download_button(
@@ -4494,13 +4506,16 @@ if tab8.open:
                         sum(1 for item in received_documents if item.get("school_year") == "2026-2027"),
                     )
     
+                    excuse_registry = None
                     try:
-                        excuse_usage = parent_excuse_usage(doc_student[3], "2026-2027")
+                        excuse_registry, _ = load_parent_excuse_registry()
+                        excuse_usage = parent_excuse_usage(doc_student[3], "2026-2027", registry=excuse_registry)
                         st.markdown("#### 📝 Scutiri / Motivări întocmite de părinte — anul școlar 2026–2027")
-                        col_exc1, col_exc2, col_exc3 = st.columns(3)
+                        col_exc1, col_exc2, col_exc3, col_exc4 = st.columns(4)
                         col_exc1.metric("Ore utilizate", excuse_usage["used_hours"])
                         col_exc2.metric("Ore rămase", excuse_usage["remaining_hours"])
                         col_exc3.metric("Limită anuală", excuse_usage["annual_limit"])
+                        col_exc4.metric("Limită zilnică", PARENT_EXCUSE_DAILY_LIMIT)
                     except DocumentStorageError as ex:
                         st.error(f"Contorul anual al motivărilor nu poate fi încărcat în siguranță: {ex}")
     
@@ -4541,6 +4556,7 @@ if tab8.open:
                                 excuse_meta = get_parent_excuse_for_document(
                                     doc_student[3],
                                     selected_doc_id,
+                                    registry=excuse_registry,
                                 )
                                 if excuse_meta is None:
                                     st.warning(
@@ -4565,11 +4581,21 @@ if tab8.open:
                                         f"**Stare:** {excuse_meta.get('status') or '—'}  \n"
                                         f"**Înregistrat la:** {transmitted_display} UTC"
                                     )
-                                    st.info(
-                                        "Cererea a fost transmisă prin contul autentificat al părintelui/reprezentantului "
-                                        "legal și este considerată depusă. Dacă sunt necesare clarificări sau documente "
-                                        "suplimentare, părintele va fi contactat."
-                                    )
+                                    if excuse_meta.get("status") == "ANULAT":
+                                        st.warning(
+                                            "Cerere anulată. Orele nu sunt incluse în plafonul zilnic sau anual. "
+                                            "PDF-ul este păstrat doar pentru istoric."
+                                        )
+                                        if excuse_meta.get("cancellation_reason"):
+                                            st.caption(excuse_meta["cancellation_reason"])
+                                    elif excuse_meta.get("status") == "TRANSMIS":
+                                        st.info(
+                                            "Cererea a fost transmisă prin contul autentificat al părintelui/reprezentantului "
+                                            "legal și este considerată depusă. Dacă sunt necesare clarificări sau documente "
+                                            "suplimentare, părintele va fi contactat."
+                                        )
+                                    else:
+                                        st.warning("Starea motivării necesită verificare înainte de prelucrare.")
                             except DocumentStorageError as ex:
                                 st.error(f"Datele administrative ale motivării nu pot fi încărcate în siguranță: {ex}")
     

@@ -10,7 +10,14 @@ import json
 import base64
 from zoneinfo import ZoneInfo
 
-from document_storage import DOCUMENT_CATEGORIES, SCHOLARSHIP_TYPES, DocumentStorageError, build_document_record, store_new_document, parent_excuse_usage, validate_parent_excuse_hours, register_transmitted_parent_excuse, find_parent_excuse_document, list_student_documents, normalize_student_key, read_registered_document, register_first_school_document_access
+from document_storage import (
+    DOCUMENT_CATEGORIES, SCHOLARSHIP_TYPES, DocumentStorageError,
+    build_document_record, store_new_document, parent_excuse_usage,
+    validate_parent_excuse_hours, register_transmitted_parent_excuse,
+    find_parent_excuse_document, get_parent_excuse_for_document, load_parent_excuse_registry,
+    list_student_documents, normalize_student_key, read_registered_document,
+    register_first_school_document_access,
+)
 from parent_excuse_pdf import generate_parent_excuse_pdf
 from notification_storage import RECIPIENT_PARENT, RECIPIENT_TEACHER, ensure_notification, list_notifications, mark_parent_source_read, reconcile_parent_inbox
 from whatsapp_delivery import teacher_phone, whatsapp_link
@@ -1139,6 +1146,8 @@ else:
                 except Exception:
                     st.error("❌ Eroare neașteptată. Documentul nu este considerat transmis.")
 
+        # Refolosim registrul doar în această afișare, niciodată la salvare.
+        excuse_registry = None
         try:
             _sent_parent_documents = list_student_documents(
                 student_found[3],
@@ -1164,8 +1173,21 @@ else:
                 _sent_parent_record = next(
                     item for item in _sent_parent_documents if item["id"] == _sent_parent_id
                 )
+                _sent_confirmed = True
+                if _sent_parent_record.get("category") == "MOTIVARE_PARINTE":
+                    excuse_registry, _ = load_parent_excuse_registry()
+                    _sent_excuse = get_parent_excuse_for_document(
+                        student_found[3], _sent_parent_id, registry=excuse_registry
+                    )
+                    if not _sent_excuse or _sent_excuse.get("status") != "TRANSMIS":
+                        _sent_confirmed = False
+                        if _sent_excuse and _sent_excuse.get("status") == "ANULAT":
+                            st.warning("Cerere anulată. Orele nu se scad din plafon. Puteți depune o cerere corectă.")
+                        else:
+                            st.warning("Înregistrarea cererii nu este confirmată. Contactați dirigintele.")
+                _sent_status = "Document transmis și înregistrat" if _sent_confirmed else "Document în istoric"
                 st.caption(
-                    f"Document transmis și înregistrat | An școlar: {_sent_parent_record.get('school_year')} | "
+                    f"{_sent_status} | An școlar: {_sent_parent_record.get('school_year')} | "
                     f"Dimensiune: {_sent_parent_record.get('size_bytes', 0)} bytes"
                 )
                 try:
@@ -1185,7 +1207,7 @@ else:
                 _persistent_doc_wa = _teacher_whatsapp_link(
                     {"message": "Catalog Online: aveți un document transmis de un părinte/reprezentant legal. Accesați Inbox-ul dirigintelui."}
                 )
-                if _persistent_doc_wa:
+                if _sent_confirmed and _persistent_doc_wa:
                     st.link_button(
                         "📲 Deschide WhatsApp către diriginte",
                         _persistent_doc_wa,
@@ -1258,8 +1280,18 @@ else:
         with tab_excuse:
             try:
                 excuse_student = get_authenticated_student_details(student_found[3])
-                excuse_usage = parent_excuse_usage(student_found[3], "2026-2027")
-
+                sent = st.session_state.pop("excuse_sent", None)
+                if sent and sent[0] == student_found[3]:
+                    st.success(
+                        "✅ Cererea a fost transmisă cu succes dirigintelui și este considerată depusă. "
+                        "Nu este necesar să prezentați la școală aceeași cerere în format tipărit."
+                    )
+                    if sent[1]:
+                        st.link_button("📲 Deschide WhatsApp către diriginte", sent[1], use_container_width=True)
+                selected_day = st.session_state.get("excuse_absence_date", datetime.date.today())
+                excuse_usage = parent_excuse_usage(
+                    student_found[3], "2026-2027", selected_day, registry=excuse_registry
+                )
                 st.metric(
                     "Ore disponibile pentru cereri în anul școlar 2026-2027",
                     f"{excuse_usage['remaining_hours']} / {excuse_usage['annual_limit']}",
@@ -1302,20 +1334,40 @@ else:
                         disabled=True,
                         key="excuse_nr_matr",
                     )
-                    st.date_input(
+                    absence_date = st.date_input(
                         "Data absenței:",
                         value=datetime.date.today(),
                         max_value=datetime.date.today(),
                         key="excuse_absence_date",
                     )
-                    st.number_input(
+                    if absence_date is None:
+                        raise ValueError("Selectați data absenței.")
+                    if absence_date != selected_day:
+                        st.rerun()
+                    max_hours = min(excuse_usage["daily_remaining_hours"], excuse_usage["remaining_hours"])
+                    st.caption(
+                        f"Maximum {excuse_usage['daily_limit']} ore pe zi pentru fiecare elev, "
+                        f"cumulat pentru ambii părinți. Ore disponibile pentru {absence_date:%d.%m.%Y}: {max_hours}."
+                    )
+                    if not excuse_usage["remaining_hours"]:
+                        st.warning("Plafonul anual a fost atins.")
+                    elif not max_hours:
+                        st.warning("Plafonul zilnic a fost atins pentru această dată.")
+                    previous_hours = st.session_state.get("excuse_hours")
+                    requested_hours = st.number_input(
                         "Numărul de ore absente în ziua selectată:",
-                        min_value=1,
-                        max_value=max(1, excuse_usage["remaining_hours"]),
-                        value=1,
+                        min_value=1 if max_hours else 0,
+                        max_value=max_hours,
+                        value=1 if max_hours else 0,
                         step=1,
+                        disabled=not max_hours,
                         key="excuse_hours",
                     )
+                    # Streamlit poate reseta câmpul când altă cerere schimbă maximul.
+                    hours_reset = previous_hours is not None and previous_hours != requested_hours
+                    preview_fields = (student_found[3], selected_parent, absence_date, requested_hours)
+                    if not max_hours or st.session_state.get("excuse_preview_fields") != preview_fields:
+                        st.session_state.pop("excuse_preview_pdf", None)
 
                     st.caption(
                         "Cererea va fi considerată depusă la diriginte numai după confirmarea "
@@ -1324,9 +1376,10 @@ else:
                     preview_excuse = st.button(
                         "📄 Generează previzualizare PDF",
                         use_container_width=True,
+                        disabled=not max_hours,
                         key="excuse_generate_preview",
                     )
-                    if preview_excuse:
+                    if preview_excuse and max_hours and not hours_reset:
                         try:
                             preview_pdf = generate_parent_excuse_pdf(
                                 parent_name=selected_parent[0],
@@ -1334,9 +1387,10 @@ else:
                                 student_name=excuse_student["nume_complet"] or student_found[1],
                                 student_address=excuse_student["adresa"],
                                 nr_matr=excuse_student["nr_matr"],
-                                absence_date=st.session_state["excuse_absence_date"],
-                                hours=st.session_state["excuse_hours"],
+                                absence_date=absence_date,
+                                hours=requested_hours,
                             )
+                            st.session_state["excuse_preview_fields"] = preview_fields
                             st.session_state["excuse_preview_pdf"] = preview_pdf
                         except ValueError as ex:
                             st.error(f"PDF-ul nu poate fi generat: {ex}")
@@ -1359,13 +1413,14 @@ else:
                         "📨 Generează, salvează și trimite",
                         use_container_width=True,
                         type="primary",
+                        disabled=not max_hours,
                         key="excuse_send_preview",
                     )
-                    if send_excuse:
+                    if (preview_excuse or send_excuse) and hours_reset and max_hours:
+                        st.warning("Disponibilul s-a schimbat. Verificați numărul de ore și încercați din nou.")
+                    elif send_excuse and max_hours:
                         try:
-                            absence_date = st.session_state["excuse_absence_date"]
-                            requested_hours = st.session_state["excuse_hours"]
-                            validate_parent_excuse_hours(student_found[3], "2026-2027", requested_hours)
+                            validate_parent_excuse_hours(student_found[3], "2026-2027", requested_hours, absence_date)
                             final_pdf = generate_parent_excuse_pdf(
                                 parent_name=selected_parent[0],
                                 parent_role=selected_parent[1],
@@ -1409,13 +1464,10 @@ else:
                                 message="Catalog Online: a fost primită o motivare/scutire de la un părinte. Accesați Inbox-ul dirigintelui.",
                                 created_at_utc=record.get("created_at_utc"),
                             )
-                            if _wa_link:
-                                st.link_button("📲 Deschide WhatsApp către diriginte",_wa_link,use_container_width=True)
                             st.session_state.pop("excuse_preview_pdf", None)
-                            st.success(
-                                "✅ Cererea a fost transmisă cu succes dirigintelui și este considerată depusă. "
-                                "Nu este necesar să prezentați la școală aceeași cerere în format tipărit."
-                            )
+                            st.session_state.pop("excuse_preview_fields", None)
+                            st.session_state["excuse_sent"] = (student_found[3], _wa_link)
+                            st.rerun()
                         except (ValueError, DocumentStorageError) as ex:
                             st.error(f"❌ Cererea nu este considerată transmisă: {ex}")
                         except Exception:

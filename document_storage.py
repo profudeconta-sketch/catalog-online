@@ -29,6 +29,7 @@ REGISTRY_PATH = f"{DOCUMENT_ROOT}/registru_documente.json"
 PENDING_ROOT = f"{DOCUMENT_ROOT}/operatii_in_asteptare"
 PARENT_EXCUSE_REGISTRY_PATH = f"{DOCUMENT_ROOT}/registru_motivari_parinte.json"
 PARENT_EXCUSE_ANNUAL_LIMIT = 40
+PARENT_EXCUSE_DAILY_LIMIT = 7
 MAX_DOCUMENT_BYTES = 15 * 1024 * 1024
 
 ALLOWED_DOCUMENT_TYPES = {
@@ -311,10 +312,33 @@ def save_parent_excuse_registry(registry, expected_sha):
     )
 
 
-def parent_excuse_usage(student_rm_pg, school_year):
+def _excuse_date(value):
+    try:
+        return dt.date.fromisoformat(str(value).strip()).isoformat()
+    except ValueError as ex:
+        raise ValueError("Data absenței nu este validă.") from ex
+
+
+def _positive_hours(value):
+    if not re.fullmatch(r"[0-9]+", str(value).strip()) or int(value) < 1:
+        raise ValueError("Introduceți un număr întreg de ore, de cel puțin o oră.")
+    return int(value)
+
+
+def parent_excuse_request_hours(value):
+    """Limita unei cereri noi. În istoric pot exista și valori mai mari."""
+    hours = _positive_hours(value)
+    if hours > PARENT_EXCUSE_DAILY_LIMIT:
+        raise ValueError(f"Se pot solicita cel mult {PARENT_EXCUSE_DAILY_LIMIT} ore pe zi.")
+    return hours
+
+
+def parent_excuse_usage(student_rm_pg, school_year, absence_date=None, *, registry=None):
     student_key = normalize_student_key(student_rm_pg)
-    registry, _ = load_parent_excuse_registry()
-    used = 0
+    day = _excuse_date(absence_date) if absence_date is not None else None
+    if registry is None:
+        registry, _ = load_parent_excuse_registry()
+    used = used_today = 0
     for item in registry["requests"]:
         if item.get("student_key") != student_key:
             continue
@@ -323,26 +347,36 @@ def parent_excuse_usage(student_rm_pg, school_year):
         if item.get("status") != "TRANSMIS":
             continue
         try:
-            used += int(item.get("hours", 0))
-        except (TypeError, ValueError):
-            raise DocumentStorageError("Registrul motivarilor contine un numar de ore invalid.")
+            hours = _positive_hours(item.get("hours"))
+            used += hours
+            if day is not None and _excuse_date(item.get("absence_date")) == day:
+                used_today += hours
+        except ValueError as ex:
+            raise DocumentStorageError("Registrul motivărilor conține o dată sau un număr de ore invalid.") from ex
     if used < 0 or used > PARENT_EXCUSE_ANNUAL_LIMIT:
         raise DocumentStorageError("Contorul anual al motivarilor este inconsistent.")
-    return {
+    usage = {
         "used_hours": used,
         "remaining_hours": PARENT_EXCUSE_ANNUAL_LIMIT - used,
         "annual_limit": PARENT_EXCUSE_ANNUAL_LIMIT,
     }
+    if day is not None:
+        usage.update(
+            daily_limit=PARENT_EXCUSE_DAILY_LIMIT,
+            daily_used_hours=used_today,
+            daily_remaining_hours=max(0, PARENT_EXCUSE_DAILY_LIMIT - used_today),
+        )
+    return usage
 
 
-def validate_parent_excuse_hours(student_rm_pg, school_year, requested_hours):
-    try:
-        hours = int(requested_hours)
-    except (TypeError, ValueError) as ex:
-        raise ValueError("Numarul de ore solicitat nu este valid.") from ex
-    if hours < 1:
-        raise ValueError("Cererea trebuie sa contina cel putin o ora.")
-    usage = parent_excuse_usage(student_rm_pg, school_year)
+def validate_parent_excuse_hours(student_rm_pg, school_year, requested_hours, absence_date, *, registry=None):
+    hours = parent_excuse_request_hours(requested_hours)
+    usage = parent_excuse_usage(student_rm_pg, school_year, _excuse_date(absence_date), registry=registry)
+    if hours > usage["daily_remaining_hours"]:
+        raise ValueError(
+            f"Limita este de {PARENT_EXCUSE_DAILY_LIMIT} ore pe zi pentru fiecare elev. "
+            f"Ore disponibile pentru data selectată: {usage['daily_remaining_hours']}."
+        )
     if hours > usage["remaining_hours"]:
         raise ValueError(
             f"Limita anuala de {PARENT_EXCUSE_ANNUAL_LIMIT} de ore ar fi depasita. "
@@ -377,7 +411,10 @@ def register_transmitted_parent_excuse(
     document_id,
     parent_name,
 ):
-    validate_parent_excuse_hours(student_rm_pg, school_year, hours)
+    absence_date = _excuse_date(absence_date)
+    # Verificăm ambele plafoane pe exact versiunea pe care o salvăm cu SHA.
+    registry, registry_sha = load_parent_excuse_registry()
+    validate_parent_excuse_hours(student_rm_pg, school_year, hours, absence_date, registry=registry)
     student_key = normalize_student_key(student_rm_pg)
     request_fingerprint = hashlib.sha256(
         (
@@ -386,7 +423,6 @@ def register_transmitted_parent_excuse(
             str(parent_name or "").strip().casefold()
         ).encode("utf-8")
     ).hexdigest()
-    registry, registry_sha = load_parent_excuse_registry()
     if any(
         item.get("request_fingerprint") == request_fingerprint
         and item.get("status") == "TRANSMIS"
@@ -415,9 +451,10 @@ def register_transmitted_parent_excuse(
 
 
 
-def get_parent_excuse_for_document(student_rm_pg, document_id):
+def get_parent_excuse_for_document(student_rm_pg, document_id, *, registry=None):
     student_key = normalize_student_key(student_rm_pg)
-    registry, _ = load_parent_excuse_registry()
+    if registry is None:
+        registry, _ = load_parent_excuse_registry()
     matches = [
         item for item in registry["requests"]
         if item.get("student_key") == student_key

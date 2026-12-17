@@ -10,6 +10,7 @@ from reportlab.lib.units import mm
 from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.platypus import Paragraph, SimpleDocTemplate, Spacer
+from document_storage import parent_excuse_request_hours
 
 SCHOOL_NAME = 'Colegiul "Emil Negruțiu" Turda'
 SCHOOL_ADDRESS = "Str. Agriculturii nr. 27"
@@ -46,12 +47,7 @@ def generate_parent_excuse_pdf(*, parent_name, parent_role, student_name, studen
     nr_matr = str(nr_matr or "").strip()
     if not all([parent_name, parent_role, student_name, nr_matr]):
         raise ValueError("Date obligatorii lipsă pentru generarea cererii.")
-    try:
-        hours = int(hours)
-    except (TypeError, ValueError) as ex:
-        raise ValueError("Numărul de ore nu este valid.") from ex
-    if hours < 1:
-        raise ValueError("Cererea trebuie să conțină cel puțin o oră.")
+    hours = parent_excuse_request_hours(hours)
     if isinstance(absence_date, str):
         absence_date = dt.date.fromisoformat(absence_date)
     if not isinstance(absence_date, dt.date) or absence_date > dt.date.today():

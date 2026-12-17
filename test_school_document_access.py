@@ -1,9 +1,11 @@
 import hashlib
+import datetime as dt
 import json
 import unittest
 from unittest.mock import patch
 
 import document_storage as ds
+from parent_excuse_pdf import generate_parent_excuse_pdf
 
 
 class SchoolDocumentAccessTests(unittest.TestCase):
@@ -165,6 +167,94 @@ class SchoolDocumentAccessTests(unittest.TestCase):
         self.assertEqual(len(self.registry["documents"]),1)
         self.assertIsNone(self.registry["documents"][0]["first_accessed_at_utc"])
         self.assertEqual(self.files,{})
+
+
+class ParentExcuseLimitTests(unittest.TestCase):
+    """Numai date fictive. Niciun acces la depozitul privat."""
+
+    def setUp(self):
+        self.student = "TEST-A"
+        self.year = "2026-2027"
+        self.day = dt.date(2026, 9, 15)
+        self.registry = {"schema_version": 1, "requests": []}
+        self.load = self.enterContext(patch.object(
+            ds, "load_parent_excuse_registry", return_value=(self.registry, "versiune")
+        ))
+        self.save = self.enterContext(patch.object(ds, "save_parent_excuse_registry"))
+
+    def submit(self, hours, *, day=None, parent="A", student=None, year=None):
+        return ds.register_transmitted_parent_excuse(
+            student_rm_pg=student or self.student, school_year=year or self.year,
+            absence_date=day or self.day, hours=hours, parent_name=parent,
+            document_id=f"doc-{len(self.registry['requests'])}",
+        )
+
+    def test_limit_is_cumulative_across_parents_and_checked_on_saved_version(self):
+        self.submit(4)
+        self.load.assert_called_once_with()
+        self.save.assert_called_once_with(self.registry, "versiune")
+        self.assertEqual(ds.parent_excuse_usage(self.student, self.year, self.day)["daily_remaining_hours"], 3)
+        with self.assertRaises(ValueError):
+            self.submit(4, parent="B")
+        self.submit(3, day=self.day.isoformat(), parent="B")
+        with self.assertRaises(ValueError):
+            self.submit(1)
+        self.assertEqual(self.save.call_count, 2)
+        self.assertEqual(len(self.registry["requests"]), 2)
+
+    def test_separate_students_dates_and_years(self):
+        self.submit(7)
+        self.submit(7, student="TEST-B")
+        self.submit(7, year="2025-2026")
+        self.submit(7, day=self.day + dt.timedelta(days=1))
+        usage = ds.parent_excuse_usage(self.student, self.year, self.day)
+        self.assertEqual((usage["used_hours"], usage["daily_remaining_hours"]), (14, 0))
+
+    def test_annual_cap_still_applies(self):
+        for offset in range(5):
+            self.submit(7, day=self.day - dt.timedelta(days=offset + 1))
+        with self.assertRaises(ValueError):
+            self.submit(6)
+        self.submit(5)
+        with self.assertRaises(ValueError):
+            self.submit(1)
+        self.assertEqual(ds.parent_excuse_usage(self.student, self.year)["remaining_hours"], 0)
+
+    def test_cancellation_keeps_history_and_frees_both_limits(self):
+        original = self.submit(7)
+        original["hours"] = 12  # înregistrare istorică peste limita nouă
+        self.assertEqual(ds.parent_excuse_usage(self.student, self.year, self.day)["daily_remaining_hours"], 0)
+        original["status"] = "ANULAT"
+        self.assertEqual(ds.parent_excuse_usage(self.student, self.year)["remaining_hours"], 40)
+        self.submit(7)
+        self.assertEqual(ds.get_parent_excuse_for_document(self.student, "doc-0")["status"], "ANULAT")
+        self.assertEqual(ds.parent_excuse_usage(self.student, self.year)["used_hours"], 7)
+
+    def test_invalid_values_rejected_before_save_or_pdf(self):
+        for value in (8, 24, 0, -1, True, 1.5, "2.5", None):
+            with self.subTest(value=value):
+                with self.assertRaises(ValueError):
+                    self.submit(value)
+                with self.assertRaises(ValueError):
+                    generate_parent_excuse_pdf(
+                        parent_name="A", parent_role="Părinte", student_name="Test",
+                        student_address="", nr_matr=self.student, absence_date=self.day, hours=value,
+                    )
+        with self.assertRaises(ValueError):
+            self.submit(1, day="dată invalidă")
+        self.save.assert_not_called()
+
+    def test_corrupt_record_and_concurrent_write_fail_closed(self):
+        row = self.submit(3)
+        row["hours"] = -1
+        with self.assertRaises(ds.DocumentStorageError):
+            self.submit(1)
+        self.assertEqual(self.save.call_count, 1)
+        row["hours"] = 3
+        self.save.side_effect = ds.DocumentConflictError("conflict")
+        with self.assertRaises(ds.DocumentConflictError):
+            self.submit(4)
+        self.assertEqual(self.save.call_count, 2)
 
 
 if __name__=="__main__":
