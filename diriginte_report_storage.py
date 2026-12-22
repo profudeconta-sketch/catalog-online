@@ -108,7 +108,7 @@ def archive_path(interval_number):
 
 def interval_2_revision_path(revision=2):
     """Copii corectate, separate de documentul inițial imuabil."""
-    if type(revision) is not int or revision not in (2,3):
+    if type(revision) is not int or revision not in (2,3,4):
         raise ReportError("Revizie de raport invalidă.")
     return f"{ROOT}/interval_02_revizia_{revision:02d}.json"
 
@@ -156,8 +156,9 @@ def read_archived_report(interval_number, *, reader=None):
         return original
     revised = _read_archive_file(interval_2_revision_path(2), interval_number, reader)
     official = _read_archive_file(interval_2_revision_path(3), interval_number, reader)
+    streamlined = _read_archive_file(interval_2_revision_path(4), interval_number, reader)
     if revised is None:
-        if official is not None:
+        if official is not None or streamlined is not None:
             raise ReportError("Revizia 02 necesară verificării reviziei 03 lipsește.")
         return original
     if original is None:
@@ -171,6 +172,8 @@ def read_archived_report(interval_number, *, reader=None):
                ("source_commit","source_sha256","captured_at","cutoff","interval","year"))):
         raise ReportError("Revizia raportului nu corespunde documentului inițial.")
     if official is None:
+        if streamlined is not None:
+            raise ReportError("Revizia 03 necesară verificării reviziei 04 lipsește.")
         return revised
     confirmed, _ = official
     # Revizia 03 adaugă exclusiv informarea oficială și metadatele sale.
@@ -183,7 +186,15 @@ def read_archived_report(interval_number, *, reader=None):
         or confirmed.get("supersedes_report_sha256") != _digest(_canonical(corrected))
         or without_revision_metadata(confirmed) != without_revision_metadata(corrected)):
         raise ReportError("Revizia 03 nu corespunde datelor din revizia 02.")
-    return official
+    if streamlined is None:
+        return official
+    presentation, _ = streamlined
+    if (presentation.get("revision") != 4
+        or presentation.get("parent_notice_version") != 1
+        or presentation.get("supersedes_report_sha256") != _digest(_canonical(confirmed))
+        or without_revision_metadata(presentation) != without_revision_metadata(confirmed)):
+        raise ReportError("Revizia 04 nu corespunde datelor din revizia 03.")
+    return streamlined
 
 
 def archive_current_report(token, interval_number, expected_sources, *, now=None):

@@ -59,6 +59,8 @@ def generate_individual_diriginte_pdf(student, subjects, eligible, conduct, repo
     p("INFORMARE OFICIALĂ INDIVIDUALĂ","title")
     p(f"Elev: {student['name']}  ·  Clasa a IX-a TH  ·  An școlar 2026–2027")
     p(f"Intervalul {report['interval']} · Situație cumulată {start} – {end} · Date confirmate la {report['captured_at'][:16].replace('T',' ')} (ora României).","note")
+    if report.get("revision") == 4:
+        p("Revizia 04 · actualizarea prezentării, fără modificarea datelor școlare.","note")
     kpis=[("Media generală",fmt(student["mg"])),("Absențe totale",student["total"]),
           ("Motivate",student["motivated"]),("Nemotivate",student["unmotivated"])]
     metrics=Table([[[par(v,"kpi"),par(k,"note")] for k,v in kpis]],colWidths=[W/4]*4,hAlign="LEFT")
@@ -84,11 +86,7 @@ def generate_individual_diriginte_pdf(student, subjects, eligible, conduct, repo
     p("Situații școlare potențial neîncheiate","heading")
     rows=[[s.name,"o singură notă" if len(s.grades)==1 else len(s.grades),s.reference,s.total,s.unmotivated,"Fără note" if not s.grades else "≥50% absențe, note insuficiente"] for s in student["no_class"]]
     table(["Disciplină / modul","Note actuale","Reper anual","Abs. totale","Abs. nemot.","Motiv"],rows,[58,23,19,19,19,36])
-    p("Discipline sub reperul orientativ al numărului de note","heading")
-    table(["Disciplină / modul","Note actuale","Reper anual","Abs. totale","Abs. nemot."],
-          [[s.name,"o singură notă" if len(s.grades)==1 else len(s.grades),s.reference,s.total,s.unmotivated] for s in student["below_ref"]],
-          [82,25,23,22,22])
-    p("Reperul de note este orientativ acolo unde regulamentul spune «de regulă»; cadrul didactic confirmă situația efectivă. TIC este exclusă din analiza neclasificării și a reperului.","note")
+    p("Reperul de note este orientativ acolo unde regulamentul spune «de regulă»; cadrul didactic confirmă situația efectivă. TIC este exclusă din analiza neclasificării.","note")
 
     p("Purtare și frecvență","heading")
     table(["Interval","Nota înregistrată","Data acordării"],[[n,g,label_date(date.fromisoformat(day))] for n,g,day in conduct],[38,65,71])

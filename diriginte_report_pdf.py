@@ -94,7 +94,7 @@ def generate_diriginte_pdf(report, *, archived=False):
         s = report["sections"][key]
         p(s["title"], "h2")
         if s["note"]:
-            p(s["note"], "note")
+            p(s["note"].replace(" și din tabelul reperelor", ""), "note")
         if not s["rows"]:
             p("Niciun caz înregistrat pentru criteriul urmărit.", "body")
             return
@@ -103,7 +103,7 @@ def generate_diriginte_pdf(report, *, archived=False):
             data.append([_paragraph(v, styles["num"] if isinstance(v, int) or (isinstance(v,str) and v.replace(",", "").isdigit() and len(v)<7) else styles["cell"]) for v in row])
         w = [BODY*x/sum(widths) for x in widths]
         t = Table(data, colWidths=w, repeatRows=1, splitByRow=1, hAlign="LEFT")
-        pad = 3 if key in {"frecventa","absente","nemotivate","discipline","corigenti","neclasificati","repere","purtare_praguri"} else 5
+        pad = 3 if key in {"frecventa","absente","nemotivate","discipline","corigenti","neclasificati","purtare_praguri"} else 5
         t.setStyle(TableStyle([
             ("BACKGROUND",(0,0),(-1,0),NAVY),
             ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,PAGE_BG]),
@@ -121,7 +121,7 @@ def generate_diriginte_pdf(report, *, archived=False):
     p(f"{CLASS_NAME}  |  Situație cumulativă {start} – {cutoff}", "subtitle")
     p(f"Întocmit de prof. ec. Gherman Octavian-Theodor · Data încheierii intervalului: {end}", "body")
     p(f"{kind}  |  Date confirmate la {stamp} (ora României)", "note")
-    if report.get("revision") in (2, 3):
+    if report.get("revision") in (2, 3, 4):
         p(f"Revizia {report['revision']:02d} · raport revizuit la " + report["revised_at"][:16].replace("T", " ") +
           " · păstrează momentul de referință al documentului inițial.", "note")
     if not report["final_ready"]:
@@ -169,7 +169,6 @@ def generate_diriginte_pdf(report, *, archived=False):
             "Situațiile sunt simulări pentru data raportului. Încheierea oficială a mediilor are loc potrivit regulamentului și evaluărilor cadrelor didactice.")
     table_for("corigenti",[43,43,20,22,22,24])
     table_for("neclasificati",[37,39,19,17,18,17,27])
-    table_for("repere",[45,53,21,17,20,18])
 
     heading("Purtare, burse și motivări")
     table_for("purtare",[50,24,26,26,23,25])
