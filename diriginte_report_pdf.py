@@ -103,7 +103,7 @@ def generate_diriginte_pdf(report, *, archived=False):
             data.append([_paragraph(v, styles["num"] if isinstance(v, int) or (isinstance(v,str) and v.replace(",", "").isdigit() and len(v)<7) else styles["cell"]) for v in row])
         w = [BODY*x/sum(widths) for x in widths]
         t = Table(data, colWidths=w, repeatRows=1, splitByRow=1, hAlign="LEFT")
-        pad = 3 if key in {"frecventa","absente","nemotivate","discipline"} else 5
+        pad = 3 if key in {"frecventa","absente","nemotivate","discipline","corigenti","neclasificati","repere","purtare_praguri"} else 5
         t.setStyle(TableStyle([
             ("BACKGROUND",(0,0),(-1,0),NAVY),
             ("ROWBACKGROUNDS",(0,1),(-1,-1),[colors.white,PAGE_BG]),
@@ -121,6 +121,9 @@ def generate_diriginte_pdf(report, *, archived=False):
     p(f"{CLASS_NAME}  |  Situație cumulativă {start} – {cutoff}", "subtitle")
     p(f"Întocmit de prof. ec. Gherman Octavian-Theodor · Data încheierii intervalului: {end}", "body")
     p(f"{kind}  |  Date confirmate la {stamp} (ora României)", "note")
+    if report.get("revision") == 2:
+        p("Revizia 02 · raport corectat la " + report["revised_at"][:16].replace("T", " ") +
+          " · păstrează momentul de referință al documentului inițial.", "note")
     if not report["final_ready"]:
         p(f"Raportul final devine disponibil după ultima zi a intervalului și înregistrarea notelor la purtare. Note lipsă pentru intervalele încheiate: {report['missing_conduct']}.", "note")
 
@@ -148,7 +151,11 @@ def generate_diriginte_pdf(report, *, archived=False):
         bar.add(String(0,1,f"Motivate {ratio:.1%}".replace(".",","),fontName=FONT,fontSize=9,fillColor=TEAL))
         bar.add(String(BODY,1,f"Nemotivate {1-ratio:.1%}".replace(".",","),fontName=FONT,fontSize=9,fillColor=RUST,textAnchor="end"))
         story.append(bar)
-    p(f"Populație analizată: {totals['students']} elevi activi; {totals['excluded']} transferați/retrași excluși. Media generală curentă respectă calculul catalogului: media aritmetică a mediilor CG și TH disponibile, fără purtare. Media clasei este media mediilor generale calculabile. Clasamentele au cel mult cinci poziții; egalitățile se departajează alfabetic (la părinți, mai întâi prin ore).","note")
+    p(f"Populație analizată: {totals['students']} elevi activi; {totals['excluded']} transferați/retrași excluși. Media generală curentă utilizează metoda de calcul a catalogului pentru disciplinele analizate: media aritmetică a mediilor de cultură generală (CG) și module tehnologice (TH) disponibile, fără purtare. Media clasei este media mediilor generale calculabile. Clasamentele au cel mult cinci poziții; egalitățile se departajează alfabetic (la părinți, mai întâi prin ore).","note")
+    if report.get("excluded_subjects"):
+        p("Domeniu de analiză al intervalului II: Informatică / TIC, M5 și M6 nu intră în evaluarea disciplinelor "
+          "și clasamentele aferente. Totalul absențelor consemnate rămâne integral; "
+          "absențe în disciplinele excluse: " + str(report.get("excluded_recorded_absences", 0)) + ".", "note")
     table_for("top_medii",[11,54,23,23,27])
     table_for("ultime_medii",[11,54,23,23,27])
 
@@ -160,16 +167,17 @@ def generate_diriginte_pdf(report, *, archived=False):
     story.append(PageBreak())
     heading("Situații școlare care necesită intervenție",
             "Situațiile sunt simulări pentru data raportului. Încheierea oficială a mediilor are loc potrivit regulamentului și evaluărilor cadrelor didactice.")
-    table_for("corigenti",[43,77,53])
-    table_for("neclasificati",[46,127])
-    table_for("repere",[46,127])
+    table_for("corigenti",[43,43,20,22,22,24])
+    table_for("neclasificati",[37,39,19,17,18,17,27])
+    table_for("repere",[45,53,21,17,20,18])
 
     heading("Purtare, burse și motivări")
-    table_for("purtare",[42,17,19,55,18,23])
+    table_for("purtare",[50,24,26,26,23,25])
+    if "purtare_praguri" in report["sections"]:
+        table_for("purtare_praguri",[47,61,23,22,21])
     table_for("burse",[58,85,31])
-    table_for("parinti",[11,87,21,24,25])
+    table_for("parinti",[10,45,51,19,24,25])
 
-    story.append(PageBreak())
     heading("Analiză sintetică și plan de acțiune","Concluziile sunt generate din indicatorii efectiv calculați pentru clasă, fără atribuirea automată a unor cauze personale.")
     p("Puncte tari","h2")
     for item in report["analysis"]["strengths"]:

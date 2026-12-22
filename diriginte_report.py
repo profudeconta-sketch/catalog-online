@@ -34,6 +34,9 @@ BUCHAREST = ZoneInfo("Europe/Bucharest")
 SHEETS = ("Cultură Generală", "Module Tehnologice", "Absențe & Purtare", "Centralizator Medii")
 LAYOUT = ((SHEETS[0], EXCEL_CG_LAYOUT), (SHEETS[1], EXCEL_MODULE_LAYOUT))
 TIC = "Informatică / TIC"
+# Excludere punctuală doar pentru intervalul al II-lea 2026–2027.
+# În intervalele următoare M5/M6 revin automat în analiză.
+INTERVAL_2_EXCLUDED = (TIC, EXCEL_MODULE_LAYOUT[-2][0], EXCEL_MODULE_LAYOUT[-1][0])
 CLASS_NAME = "IX TH · Turism și alimentație"
 _DATE = re.compile(r"(\d{1,2})[./-](\d{1,2})(?:[./-](\d{2}|\d{4}))?")
 
@@ -250,20 +253,14 @@ def _grade_rows(items):
             for i, s in enumerate(items, 1)]
 
 
-def _subject_description(s):
-    return f"{s.name}: {len(s.grades)}/{s.reference} note · {s.total} abs. ({s.unmotivated} N)"
+def _notes_label(s):
+    """Numărul de note este o coloană distinctă, cu mențiunea cerută."""
+    return "o singură notă" if len(s.grades) == 1 else len(s.grades)
 
 
-_SHORT_NAMES = dict(zip(
-    (name for name, _ in EXCEL_CG_LAYOUT + EXCEL_MODULE_LAYOUT),
-    ("Română", "Engleză", "Franceză", "Matematică", "Fizică", "Chimie",
-     "Biologie", "Istorie", "Geografie", "Logică", "TIC", "Ed. fizică",
-     "Religie", "Arte vizuale", "M1", "M2", "M3", "M4", "M5", "M6"),
-))
-
-
-def _short_subject_description(s):
-    return f"{_SHORT_NAMES[s.name]} {len(s.grades)}/{s.reference} · {s.total} ({s.unmotivated} N)"
+def _evaluation_row(student, subject):
+    return [student, subject.name, _notes_label(subject), subject.reference,
+            subject.total, subject.unmotivated]
 
 
 def _analysis(students, sections, totals, month):
@@ -271,9 +268,9 @@ def _analysis(students, sections, totals, month):
     high = sum(s["mg"] is not None and s["mg"] >= 9 for s in students)
     regular = sum(s["total"] == 0 for s in students)
     no_unmotivated = sum(s["unmotivated"] == 0 for s in students)
-    at_risk = len(sections["corigenti"]["rows"])
-    deferred = len(sections["neclasificati"]["rows"])
-    low_ref = len(sections["repere"]["rows"])
+    at_risk = sum(bool(s["failures"]) for s in students)
+    deferred = sum(bool(s["no_class"]) for s in students)
+    low_ref = sum(bool(s["below_ref"]) for s in students)
     conduct = len(sections["purtare"]["rows"])
     social = len(sections["burse"]["rows"])
     limited = sum(s["excuses"]["remaining"] <= 7 for s in students)
@@ -364,7 +361,9 @@ def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, i
     complete_intervals = [i.number for i in INTERVALS if i.end_date <= cutoff]
     missing = 0
     students = []
-    by_subject = {name: Counter() for _, layout in LAYOUT for name, _ in layout}
+    excluded_subjects = INTERVAL_2_EXCLUDED if interval.number == 2 else ()
+    by_subject = {name: Counter() for _, layout in LAYOUT for name, _ in layout if name not in excluded_subjects}
+    excluded_recorded_absences = 0
     outside_excuses = 0
     for p, row in active:
         key, name = _name(p["matricol"]), _name(p["nume_complet"])
@@ -374,22 +373,27 @@ def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, i
                 missing += 1
         subjects = _subjects(wb, row, cutoff)
         stats = overview_summary([s.overview for s in subjects])
+        eligible = [s for s in subjects if s.name not in excluded_subjects]
+        # Mediile și evaluarea disciplinelor au domeniu filtrat; nicio absență
+        # consemnată nu se ascunde din totaluri sau pragurile de purtare/bursă.
+        grade_stats = overview_summary([s.overview for s in eligible])
+        excluded_recorded_absences += sum(s.total for s in subjects if s.name in excluded_subjects)
         thresholds = [s for s in subjects if s.absence_threshold]
         _, penalty, steps_total, steps_subject, _, projected = calculate_conduct_from_absences(
             [Decimal(10)] * 5, stats["abs_nem"], len(thresholds)
         )
-        for s in subjects:
+        for s in eligible:
             by_subject[s.name].update(total=s.total, motivated=s.total-s.unmotivated, unmotivated=s.unmotivated)
-        failures = [s for s in subjects if s.annual is not None and s.annual < 5]
-        no_class = [s for s in subjects if s.name != TIC and s.deferred]
-        below_ref = [s for s in subjects if s.name != TIC and s.insufficient and not s.deferred]
+        failures = [s for s in eligible if s.annual is not None and s.annual < 5]
+        no_class = [s for s in eligible if s.name != TIC and s.deferred]
+        below_ref = [s for s in eligible if s.name != TIC and s.insufficient and not s.deferred]
         scholarship = registered_scholarship(p)
         monthly = sum(a_day is not None and (a_day.year, a_day.month) == (scholarship_month.year, scholarship_month.month)
                       for s in subjects for a in s.overview.unmotivated
                       for a_day in [absence_calendar_date(a)])
         excuses = _excuses(excuse_registry, key, cutoff, captured)
         outside_excuses += excuses["out_of_year"]
-        students.append(dict(name=name, key=key, mg=stats["mg"], mcg=stats["mcg"], mth=stats["mth"],
+        students.append(dict(name=name, key=key, mg=grade_stats["mg"], mcg=grade_stats["mcg"], mth=grade_stats["mth"],
                              total=stats["tot_abs"], unmotivated=stats["abs_nem"], motivated=stats["abs_mot"],
                              failures=failures, no_class=no_class, below_ref=below_ref,
                              projected=int(projected), penalty=penalty, steps_total=steps_total,
@@ -420,31 +424,36 @@ def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, i
          for i, (name, count) in enumerate([(k,v) for k,v in ranked_subjects if v["total"] > 0][:5], 1)])
     failed = []
     for s in students:
-        if not s["failures"]:
-            continue
-        status = "Risc de repetenție (>2 discipline)" if len(s["failures"]) > 2 else "Risc de corigență"
-        if s["projected"] < 6:
-            status += " · purtare simulată sub 6"
-        if s["no_class"] or s["below_ref"]:
-            status += " · situație de clarificat"
-        failed.append([s["name"], "\n".join(f"{f.name} — {fmt(f.overview.average)} → {f.annual}" for f in s["failures"]), status])
+        status = "Risc de repetenție" if len(s["failures"]) > 2 else "Risc de corigență"
+        for f in s["failures"]:
+            failed.append([s["name"], f.name, fmt(f.overview.average), f.annual, _notes_label(f), status])
     sections["corigenti"] = _section("corigenti", "Corigențe / repetenție potențială la discipline",
-        ["Elev", "Disciplină: medie curentă → medie anuală simulată", "Interpretare"], failed,
-        "Rotunjire la întreg, cu 0,50 în favoarea elevului. Simulare pentru disciplinele cu note; statutul final depinde și de situațiile neîncheiate și de purtare.")
+        ["Elev", "Disciplină / modul", "Media curentă", "Media anuală simulată", "Note", "Interpretare"], failed,
+        f"{sum(bool(s['failures']) for s in students)} elevi · {len(failed)} situații elev-disciplină. Rotunjire la întreg, cu 0,50 în favoarea elevului. Peste două discipline cu medie anuală simulată sub 5 indică risc de repetenție. Statutul final depinde și de situațiile neîncheiate și de purtare, prezentate separat.")
+    scope_note = ("Intervalul al II-lea: Informatică / TIC, M5 și M6 sunt excluse din evaluarea disciplinelor, "
+                  "conform precizării dirigintelui privind lipsa activității/evidenței relevante. "
+                  "M5 și M6 revin în analiză în intervalele următoare.")
+    evaluation_cols = ["Elev", "Disciplină / modul", "Note actuale", "Reper anual", "Absențe totale", "Abs. nemot."]
     sections["neclasificati"] = _section("neclasificati", "Elevi neclasificabili în simulare (situații amânate)",
-        ["Elev", "Discipline / module fără note sau ≥50% absențe și note insuficiente"],
-        [[s["name"], "\n".join(_subject_description(f) for f in s["no_class"])] for s in students if s["no_class"]],
-        "Informatică / TIC este exclusă doar din această analiză și din tabelul reperelor. Practica și modulele rămân incluse; lipsa notelor poate ține de planificarea lor.")
+        evaluation_cols + ["Motiv"],
+        [_evaluation_row(s["name"], f) + ["Fără note" if not f.grades else "≥50% absențe; note insuficiente"]
+         for s in students for f in s["no_class"]],
+        f"{sum(bool(s['no_class']) for s in students)} elevi · {sum(len(s['no_class']) for s in students)} situații elev-disciplină. Abs. nemot. = absențe nemotivate. " + (scope_note if excluded_subjects else "Informatică / TIC este exclusă doar din această analiză și din tabelul reperelor. Practica și modulele rămân incluse; lipsa notelor poate ține de planificarea lor."))
     sections["repere"] = _section("repere", "Atenționare · note sub reperul anual, cu medie calculabilă",
-        ["Elev", "Disciplină / modul: note actuale / reper anual · absențe totale (N = nemotivate)"],
-        [[s["name"], "  •  ".join(_short_subject_description(f) for f in s["below_ref"])] for s in students if s["below_ref"]],
-        "Reperul de note este orientativ acolo unde regulamentul spune «de regulă». Profesorul confirmă dacă există efectiv o situație amânată. Nu este o clasificare definitivă. Notație: disciplină, note/reper · total absențe (N = nemotivate); M1–M6 sunt modulele din catalog.")
+        evaluation_cols,
+        [_evaluation_row(s["name"], f) for s in students for f in s["below_ref"]],
+        f"{sum(bool(s['below_ref']) for s in students)} elevi · {sum(len(s['below_ref']) for s in students)} situații elev-disciplină. Abs. nemot. = absențe nemotivate. Reperul de note este orientativ acolo unde regulamentul spune «de regulă». Profesorul confirmă dacă există efectiv o situație amânată. Nu este o clasificare definitivă. Disciplinele cu o singură notă sunt marcate explicit.")
+    discipline_thresholds = sorted(students, key=lambda t: (t["projected"], *_order(t)))
     sections["purtare"] = _section("purtare", "Media anuală la purtare · diminuare exclusiv din absențe",
-        ["Elev", "Nemot.", "Trepte 20 abs.", "Discipline ≥20% (N / ore anuale)", "Reducere", "Media simulată"],
-        [[s["name"], s["unmotivated"], s["steps_total"],
-          "\n".join(f"{f.name}: {f.unmotivated}/{f.annual_hours}" for f in s["thresholds"]) or "—",
-          s["penalty"], s["projected"]] for s in sorted(students, key=lambda t: (t["projected"], *_order(t))) if s["penalty"] > 0],
+        ["Elev", "Nemotivate", "Trepte de 20 abs.", "Discipline ≥20%", "Reducere", "Media simulată"],
+        [[s["name"], s["unmotivated"], s["steps_total"], s["steps_subject"],
+          s["penalty"], s["projected"]] for s in discipline_thresholds if s["penalty"] > 0],
         "Bază ipotetică 10 pentru toate cele cinci intervale; se aplică criteriul mai sever dintre treptele totale și numărul disciplinelor care ating 20%. Notele reale la purtare rămân neschimbate.")
+    sections["purtare_praguri"] = _section("purtare_praguri", "Detalierea pragului de 20% pe discipline",
+        ["Elev", "Disciplină / modul", "Nemotivate", "Ore anuale", "Procent"],
+        [[s["name"], f.name, f.unmotivated, f.annual_hours, fmt(100*f.unmotivated/f.annual_hours) + "%"]
+         for s in discipline_thresholds for f in s["thresholds"]],
+        "Se prezintă numai disciplinele care au atins pragul de 20% din numărul anual de ore.")
     month = month_name(scholarship_month)
     sections["burse"] = _section("burse", f"Burse sociale · {month} · prag lunar atins",
         ["Elev", "Bursă socială înregistrată", "Nemotivate în lună"],
@@ -454,8 +463,8 @@ def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, i
         f"Cel puțin {SCHOLARSHIP_LIMIT} absențe nemotivate în luna de referință (ultima lună a intervalului la arhivare). Criteriul se aplică tuturor burselor sociale înregistrate; sprijinul CES distinct nu este tratat automat ca bursă socială. Lista este de verificat de comisia de burse; motivările ulterioare admise pot modifica situația.")
     parent_rank = sorted([s for s in students if s["excuses"]["count"]], key=lambda s: (-s["excuses"]["count"], -s["excuses"]["hours"], *_order(s)))[:5]
     sections["parinti"] = _section("parinti", "Top 5 · părinți după numărul cererilor de motivare",
-        ["Loc", "Elev / părinte(i) care au transmis", "Cereri", "Ore utilizate", "Sold / 40 h"],
-        [[i, f'{s["name"]}\n{s["excuses"]["parents"]}', s["excuses"]["count"], s["excuses"]["hours"], s["excuses"]["remaining"]]
+        ["Loc", "Elev", "Părinte(i) care au transmis", "Cereri", "Ore utilizate", "Sold / 40 h"],
+        [[i, s["name"], s["excuses"]["parents"], s["excuses"]["count"], s["excuses"]["hours"], s["excuses"]["remaining"]]
          for i, s in enumerate(parent_rank, 1)],
         f"Clasament pe elev/familie, după numărul cererilor transmise; la egalitate, după ore. Plafon unic per elev de {PARENT_EXCUSE_ANNUAL_LIMIT} ore; cererile anulate sunt excluse. Cererile înregistrate nu sunt echivalente cu absențele motivate în catalog.")
     if outside_excuses:
@@ -464,4 +473,5 @@ def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, i
     return dict(schema_version=1, year=YEAR, interval=interval.number, interval_end=interval.end_date.isoformat(),
                 start=START.isoformat(), cutoff=cutoff.isoformat(), captured_at=captured.isoformat(),
                 source_commit=source_commit, final_ready=cutoff >= interval.end_date and missing == 0,
-                missing_conduct=missing, month=month, totals=totals, sections=sections, analysis=analysis)
+                missing_conduct=missing, month=month, totals=totals, sections=sections, analysis=analysis,
+                excluded_subjects=list(excluded_subjects), excluded_recorded_absences=excluded_recorded_absences)

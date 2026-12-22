@@ -98,7 +98,7 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(r["totals"]["total"],53)
         self.assertEqual(r["totals"]["motivated"],3)
         self.assertEqual(r["totals"]["unmotivated"],50)
-        self.assertEqual(len(r["sections"]),12)
+        self.assertEqual(len(r["sections"]),13)
         top=r["sections"]["top_medii"]["rows"]; bottom=r["sections"]["ultime_medii"]["rows"]
         self.assertEqual(top[0][1],"Elev Test 6")
         self.assertEqual(bottom[0][1],"Elev Test 1")
@@ -112,11 +112,11 @@ class ReportTests(unittest.TestCase):
     def test_simulations_are_distinct_and_tick_exact_thresholds(self):
         r=self.report()["sections"]
         rows=r["corigenti"]["rows"]
-        self.assertIn("Matematică",rows[0][1])
-        self.assertNotIn("Fizică",rows[0][1]) # 4,50 rounds to 5.
+        self.assertIn("Matematică",[r[1] for r in rows if r[0]=="Elev Test 1"])
+        self.assertNotIn("Fizică",[r[1] for r in rows if r[0]=="Elev Test 1"]) # 4,50 rounds to 5.
         unclassified=r["neclasificati"]["rows"]
         self.assertEqual(len(unclassified),1)
-        self.assertIn("Chimie: 0/4 note · 10 abs.",unclassified[0][1])
+        self.assertEqual(unclassified[0][1:6],["Chimie",0,4,10,10])
         self.assertTrue(all("TIC" not in str(row) for row in unclassified+r["repere"]["rows"]))
         conduct={row[0]:row for row in r["purtare"]["rows"]}
         self.assertEqual(conduct["Elev Test 1"][-1],8) # two subject thresholds vs 1 total step
@@ -125,8 +125,63 @@ class ReportTests(unittest.TestCase):
         self.assertEqual(r["burse"]["rows"][0][-1],12)
         self.assertEqual(r["burse"]["rows"][1][-1],10)
         self.assertIn("Decembrie 2026",r["burse"]["title"])
-        self.assertEqual(r["parinti"]["rows"][0][2:],[2,7,33])
-        self.assertIn("Test Tata",r["parinti"]["rows"][0][1])
+        self.assertEqual(r["parinti"]["rows"][0][3:],[2,7,33])
+        self.assertIn("Test Tata",r["parinti"]["rows"][0][2])
+
+    def test_interval_two_scope_and_one_grade_annotation(self):
+        # Două discipline cu o singură notă, una sub 5.
+        for col in (167,220):
+            for idx in range(1,4):
+                self.wb[dr.SHEETS[0]].cell(9,col+2*idx).value=None
+                self.wb[dr.SHEETS[0]].cell(9,col+2*idx+1).value=None
+        # M5 și M6 nu se iau în calcul în intervalul II, chiar dacă ar avea
+        # note; absențele eventual consemnate rămân în totalul integral.
+        for col in (220,273):
+            for i in range(4):
+                self.wb[dr.SHEETS[1]].cell(9,col+2*i,1)
+                self.wb[dr.SHEETS[1]].cell(9,col+2*i+1,"10.12")
+        self.wb[dr.SHEETS[1]].cell(9,220+21,"11.12")
+        r=self.report()
+        self.assertEqual(r["excluded_subjects"],list(dr.INTERVAL_2_EXCLUDED))
+        self.assertEqual(r["excluded_recorded_absences"],1)
+        self.assertEqual(r["totals"]["total"],54)
+        for key in ("corigenti","neclasificati","repere","discipline"):
+            for row in r["sections"][key]["rows"]:
+                self.assertNotIn("M5",str(row))
+                self.assertNotIn("M6",str(row))
+                self.assertNotIn("TIC",str(row))
+        self.assertIn("o singură notă",str(r["sections"]["corigenti"]["rows"]))
+        self.assertIn("o singură notă",str(r["sections"]["repere"]["rows"]))
+        pdf=generate_diriginte_pdf(r,archived=True)
+        body=" ".join(page.extract_text() for page in PdfReader(BytesIO(pdf)).pages)
+        self.assertIn("o singură notă",body)
+        self.assertIn("M5 și M6",body)
+        future=self.report(datetime(2027,1,12,12,tzinfo=dr.BUCHAREST))
+        self.assertEqual(future["excluded_subjects"],[])
+        self.assertIn("M5",str(future["sections"]["corigenti"]["rows"]))
+        self.assertIn("M6",str(future["sections"]["corigenti"]["rows"]))
+        self.assertEqual(future["totals"]["total"],54)
+
+    def test_revision_preferred_only_if_original_matches(self):
+        original=self.report()
+        original["source_sha256"]={"test":"x"}
+        original_pdf=generate_diriginte_pdf(original,archived=True)
+        original_raw=storage._pack(original,original_pdf)
+        revision=dict(original,revision=2,revised_at=NOW.isoformat(),
+                      supersedes_report_sha256=storage._digest(storage._canonical(original)))
+        revision_pdf=generate_diriginte_pdf(revision,archived=True)
+        revised_raw=storage._pack(revision,revision_pdf)
+        files={storage.archive_path(2):(original_raw,"original"),
+               storage.interval_2_revision_path():(revised_raw,"revised")}
+        with patch.object(storage,"private_read",side_effect=lambda path:files.get(path,(None,None))):
+            self.assertEqual(storage.read_archived_report(2),(revision,revision_pdf))
+            self.assertEqual(files[storage.archive_path(2)][0],original_raw)
+            bad=dict(revision,supersedes_report_sha256="b"*64)
+            files[storage.interval_2_revision_path()]=(storage._pack(bad,revision_pdf),"bad")
+            with self.assertRaises(dr.ReportError):
+                storage.read_archived_report(2)
+            del files[storage.interval_2_revision_path()]
+            self.assertEqual(storage.read_archived_report(2),(original,original_pdf))
 
     def test_final_requires_last_day_and_each_conduct_grade(self):
         self.conduct["grades"].pop(0)
