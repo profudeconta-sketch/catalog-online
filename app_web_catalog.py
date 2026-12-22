@@ -3517,6 +3517,9 @@ if tab5.open:
     # --- TAB 7: RAPORT DIRIGINTE ---
 if tab6.open:
     with tab6:
+        from diriginte_report_view import render_diriginte_interval_report
+        render_diriginte_interval_report(get_required_secret("GITHUB_TOKEN"))
+        st.divider()
         st.subheader("📋 Raport Sintetic al Dirigintelui")
         col_r1, col_r2 = st.columns([3, 1])
         with col_r2:

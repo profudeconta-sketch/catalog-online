@@ -496,6 +496,20 @@ def calculate_conduct(
     subject_results: Sequence[SubjectResult],
 ) -> tuple[Decimal, int, int, int, str, Decimal]:
     """ROFUIP art. 108–109 + Statut art. 28: bază anuală, apoi diminuare pentru absențe."""
+    return calculate_conduct_from_absences(
+        interval_conduct_grades, total_unmotivated,
+        sum(1 for s in subject_results if s.reaches_20_percent),
+    )
+
+
+def calculate_conduct_from_absences(
+    interval_conduct_grades: Sequence[Decimal],
+    total_unmotivated: int,
+    subject_threshold_steps: int,
+) -> tuple[Decimal, int, int, int, str, Decimal]:
+    """Permite simularea purtării și când unele discipline nu au încă note."""
+    if total_unmotivated < 0 or subject_threshold_steps < 0:
+        raise AnnualClosureError("Numărul absențelor sau al pragurilor este invalid.")
     if len(interval_conduct_grades) != len(CLJ_2026_2027_COURSE_INTERVALS):
         raise AnnualClosureError(
             "Închiderea anuală necesită câte o notă la purtare pentru toate cele 5 "
@@ -506,7 +520,6 @@ def calculate_conduct(
     rounded_base = Decimal(round_annual_subject_average(raw_base))
 
     total_steps = total_unmotivated // 20
-    subject_threshold_steps = sum(1 for s in subject_results if s.reaches_20_percent)
 
     # Criteriile legale sunt alternative („sau”). Nu însumăm aceeași nefrecventare
     # de două ori; aplicăm numărul de trepte rezultat din criteriul mai sever.
