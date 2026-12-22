@@ -3518,7 +3518,7 @@ if tab5.open:
 if tab6.open:
     with tab6:
         from diriginte_report_view import render_diriginte_interval_report
-        render_diriginte_interval_report(get_required_secret("GITHUB_TOKEN"))
+        render_diriginte_interval_report(get_required_secret("GITHUB_TOKEN"), student_names={normalize_student_key(e[3]): e[1] for e in ELEVI})
         st.divider()
         st.subheader("📋 Raport Sintetic al Dirigintelui")
         col_r1, col_r2 = st.columns([3, 1])
@@ -4407,6 +4407,7 @@ if tab8.open:
                         sent_labels = {
                             "INSTIINTARE": "Înștiințare",
                             "DOCUMENT_SCOALA": "Document transmis de școală",
+                            "RAPORT_INDIVIDUAL_DIRIGINTE": "Informare oficială individuală",
                         }
                         selected_sent_id = st.selectbox(
                             "Document trimis:",

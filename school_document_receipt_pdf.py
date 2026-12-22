@@ -47,7 +47,7 @@ def _as_utc_datetime(value):
     return parsed.astimezone(dt.timezone.utc)
 
 
-def generate_school_document_receipt_pdf(*, student_name, source_document_name, accessed_at_utc, source_document_id):
+def generate_school_document_receipt_pdf(*, student_name, source_document_name, accessed_at_utc, source_document_id, access_only=False, source_sha256=None):
     student_name = str(student_name or "").strip()
     source_document_name = str(source_document_name or "").strip()
     source_document_id = str(source_document_id or "").strip()
@@ -57,8 +57,9 @@ def generate_school_document_receipt_pdf(*, student_name, source_document_name, 
     accessed = _as_utc_datetime(accessed_at_utc)
     accessed_local = accessed.astimezone(ZoneInfo("Europe/Bucharest"))
     _register_unicode_fonts()
+    receipt_title = "Confirmare de primire și accesare" if access_only else "Confirmare de primire și luare la cunoștință"
     output = io.BytesIO()
-    doc = SimpleDocTemplate(output, pagesize=A4, rightMargin=22*mm, leftMargin=22*mm, topMargin=18*mm, bottomMargin=18*mm, title="Confirmare de primire și luare la cunoștință", author=SCHOOL_NAME, invariant=1)
+    doc = SimpleDocTemplate(output, pagesize=A4, rightMargin=22*mm, leftMargin=22*mm, topMargin=18*mm, bottomMargin=18*mm, title=receipt_title, author=SCHOOL_NAME, invariant=1)
     styles = getSampleStyleSheet()
     header = ParagraphStyle("ReceiptHeader", parent=styles["Normal"], fontName=FONT_REGULAR, fontSize=10, leading=13, alignment=TA_LEFT)
     title = ParagraphStyle("ReceiptTitle", parent=styles["Title"], fontName=FONT_BOLD, fontSize=16, leading=20, alignment=TA_CENTER, spaceBefore=12, spaceAfter=16)
@@ -74,11 +75,13 @@ def generate_school_document_receipt_pdf(*, student_name, source_document_name, 
         Paragraph(_safe(SCHOOL_FAX), header),
         Paragraph(_safe(SCHOOL_EMAIL), header),
         Spacer(1, 5*mm),
-        Paragraph("Confirmare de primire și luare la cunoștință", title),
-        Paragraph(f"Documentul transmis de unitatea de învățământ a fost accesat prin contul autentificat aferent elevului <b>{_safe(student_name)}</b>, la data de <b>{date_text}</b>, ora <b>{time_text}</b>. Prin accesarea documentului se confirmă luarea la cunoștință a conținutului acestuia de către părintele/reprezentantul legal al elevului.", body),
+        Paragraph(receipt_title, title),
+        Paragraph(f"Documentul transmis de unitatea de învățământ a fost accesat prin contul autentificat aferent elevului <b>{_safe(student_name)}</b>, la data de <b>{date_text}</b>, ora <b>{time_text}</b>. " + ("Această confirmare atestă primirea și punerea documentului în consultare, nu citirea integrală a conținutului." if access_only else "Prin accesarea documentului se confirmă luarea la cunoștință a conținutului acestuia de către părintele/reprezentantul legal al elevului."), body),
         Paragraph(f"Document accesat: <b>{_safe(source_document_name)}</b>", body),
         Paragraph(f"Identificator document: <b>{_safe(source_document_id)}</b>", note),
         Paragraph("Prezenta confirmare a fost generată automat de sistemul informatic la prima accesare a documentului și atestă data și ora la care documentul a fost pus în consultare prin contul autentificat aferent elevului.", note),
     ]
+    if access_only and source_sha256:
+        story.insert(-1, Paragraph(f"SHA-256 document: {_safe(source_sha256)}", note))
     doc.build(story)
     return output.getvalue()

@@ -5,11 +5,13 @@ import streamlit as st
 from diriginte_report import BUCHAREST, INTERVALS, YEAR, current_interval, fmt, label_date
 from diriginte_report_storage import archive_current_report, prepare_current_report, read_archived_report
 from diriginte_report_pdf import generate_diriginte_pdf
+from individual_report_publication import publication_status, publish_due_report
+from document_storage import DocumentStorageError
 
 STATE_KEY = "_diriginte_interval_report_v3"
 
 
-def render_diriginte_interval_report(token):
+def render_diriginte_interval_report(token, student_names=None):
     st.subheader("📑 Raport cumulativ al dirigintelui — pe intervale de cursuri")
     st.caption("Situația de la începutul anului școlar până la data întocmirii. "
                "Raportul final poate fi arhivat din ultima zi a intervalului, după înregistrarea notelor la purtare. "
@@ -63,6 +65,43 @@ def render_diriginte_interval_report(token):
     if not live:
         st.caption("Pentru intervalele anterioare se consultă raportul arhivat. "
                    "Datele de astăzi nu sunt prezentate retroactiv ca situație istorică.")
+    publication_panel = st.expander("📬 Publicarea individuală și confirmările părinților", expanded=False,
+                                    key="individual_report_publication", on_change="rerun")
+    if publication_panel.open:
+        with publication_panel:
+            try:
+                status_key=f"_individual_report_status_{interval}"
+                if st.button("🔄 Actualizează confirmările",key=f"individual_report_refresh_{interval}"):
+                    st.session_state.pop(status_key,None)
+                if status_key not in st.session_state:
+                    st.session_state[status_key]=publication_status(token,interval)
+                status=st.session_state[status_key]
+                if status is None:
+                    st.info("Rapoartele individuale nu sunt încă publicate. Publicarea automată se efectuează în ultima zi a intervalului după completarea notelor la purtare.")
+                    if today==INTERVALS[interval-1].end_date and st.button("Verifică și publică acum (rezervă)",key=f"individual_report_publish_{interval}"):
+                        with st.spinner("Se validează toate sursele și se publică atomic…"):
+                            result=publish_due_report(token)
+                        st.session_state.pop(status_key,None)
+                        if result["status"] in ("PUBLISHED","ALREADY_PUBLISHED"):
+                            st.success(f"{result['count']} rapoarte individuale publicate.")
+                            st.rerun()
+                        elif result["status"]=="WAITING_CONDUCT":
+                            st.warning("Lipsesc note la purtare; publicarea este blocată în siguranță.")
+                else:
+                    docs=status["documents"]
+                    received=sum(bool(d.get("first_accessed_at_utc")) for d in docs)
+                    c1,c2,c3=st.columns(3)
+                    c1.metric("Publicate",len(docs)); c2.metric("Accesate",received); c3.metric("Neaccesate",len(docs)-received)
+                    st.caption("Confirmările provin din prima deschidere prin contul părintelui, nu din modul de verificare al dirigintelui.")
+                    names=student_names or {}
+                    records=[]
+                    for d in docs:
+                        timestamp=d.get("first_accessed_at_utc")
+                        time_local=datetime.fromisoformat(timestamp).astimezone(BUCHAREST).strftime("%d.%m.%Y %H:%M:%S") if timestamp else "—"
+                        records.append({"Elev":names.get(d["student_key"],"Elev"),"Stare":"Accesat" if timestamp else "Neaccesat","Prima accesare (ora României)":time_local})
+                    st.dataframe(records,hide_index=True,use_container_width=True)
+            except (DocumentStorageError, ValueError, RuntimeError) as ex:
+                st.error(f"Starea publicării nu poate fi confirmată: {ex}")
     if state is None:
         return
     report = state["report"]

@@ -16,8 +16,9 @@ from document_storage import (
     validate_parent_excuse_hours, register_transmitted_parent_excuse,
     find_parent_excuse_document, get_parent_excuse_for_document, load_parent_excuse_registry,
     list_student_documents, normalize_student_key, read_registered_document,
-    register_first_school_document_access,
+    register_first_school_document_access, _token,
 )
+from individual_report_publication import REPORT_TYPE, open_individual_report
 from parent_excuse_pdf import generate_parent_excuse_pdf
 from notification_storage import RECIPIENT_PARENT, RECIPIENT_TEACHER, ensure_notification, list_notifications, mark_parent_source_read, reconcile_parent_inbox
 from whatsapp_delivery import teacher_phone, whatsapp_link
@@ -810,6 +811,7 @@ else:
                 school_type_labels = {
                     "INSTIINTARE": "Înștiințare",
                     "DOCUMENT_SCOALA": "Document transmis de școală",
+                    REPORT_TYPE: "Informare oficială individuală – raport diriginte",
                 }
                 selected_school_document_id = st.selectbox(
                     "Selectați documentul:",
@@ -830,38 +832,38 @@ else:
                     if item["id"] == selected_school_document_id
                 )
 
-                if selected_school_document.get("first_accessed_at_utc"):
-                    st.success(
-                        "✅ Acest document a fost deja accesat prin contul autentificat "
-                        "aferent elevului."
-                    )
+                individual_report = selected_school_document.get("document_type") == REPORT_TYPE
+                if teacher_mode:
+                    st.caption("Mod de verificare: accesul dirigintelui nu generează confirmarea de primire a părintelui.")
+                elif selected_school_document.get("first_accessed_at_utc"):
+                    st.success("✅ Acest document a fost deja accesat prin contul autentificat aferent elevului.")
+                elif individual_report:
+                    st.warning("🔔 Informare oficială nouă. La deschidere se înregistrează automat confirmarea primirii în Catalog Online.")
                 else:
-                    st.warning(
-                        "🔔 Document nou de la școală. Confirmarea de primire și luare la "
-                        "cunoștință va fi înregistrată numai când apăsați butonul de mai jos."
-                    )
+                    st.warning("🔔 Document nou de la școală. Confirmarea de primire și luare la cunoștință va fi înregistrată numai când apăsați butonul de mai jos.")
 
-                access_key = f"school_document_access_{student_found[3]}_{selected_school_document_id}"
-                if st.button(
-                    "📄 Deschide documentul și confirmă luarea la cunoștință",
+                role_key = "teacher" if teacher_mode else "parent"
+                access_key = f"school_document_access_{role_key}_{student_found[3]}_{selected_school_document_id}"
+                open_label = ("📄 Verifică documentul (fără confirmare)" if teacher_mode else
+                              "📄 Deschide raportul individual și confirmă primirea" if individual_report else
+                              "📄 Deschide documentul și confirmă luarea la cunoștință")
+                if st.button(open_label,
                     type="primary" if not selected_school_document.get("first_accessed_at_utc") else "secondary",
-                    use_container_width=True,
-                    key=f"open_{access_key}",
-                ):
+                    use_container_width=True,key=f"open_{access_key}"):
                     try:
                         access_was_new = False
-                        if not selected_school_document.get("first_accessed_at_utc"):
-                            access_result = register_first_school_document_access(
-                                student_rm_pg=student_found[3],
-                                student_name=student_found[1],
-                                document_id=selected_school_document_id,
-                            )
-                            access_was_new = bool(access_result.get("created"))
-                            mark_parent_source_read(_parent_student_key, selected_school_document_id)
-                        verified_meta, verified_content = read_registered_document(
-                            student_found[3],
-                            selected_school_document_id,
-                        )
+                        if individual_report and not teacher_mode:
+                            verified_meta, verified_content, access_was_new = open_individual_report(
+                                _token(),student_rm_pg=student_found[3],student_name=student_found[1],
+                                document_id=selected_school_document_id,parent_authenticated=bool(pin_correct and not teacher_mode))
+                        else:
+                            # Verifică PDF-ul înainte de orice confirmare.
+                            verified_meta, verified_content = read_registered_document(student_found[3],selected_school_document_id)
+                            if not teacher_mode and not selected_school_document.get("first_accessed_at_utc"):
+                                access_result = register_first_school_document_access(
+                                    student_rm_pg=student_found[3],student_name=student_found[1],document_id=selected_school_document_id)
+                                access_was_new = bool(access_result.get("created"))
+                                mark_parent_source_read(_parent_student_key, selected_school_document_id)
                         st.session_state[access_key] = {
                             "document_id": selected_school_document_id,
                             "filename": verified_meta.get("original_filename", "document"),
@@ -869,20 +871,13 @@ else:
                             "content": verified_content,
                         }
                         if access_was_new:
-                            st.success(
-                                "✅ Documentul a fost accesat. Confirmarea de primire și luare "
-                                "la cunoștință a fost înregistrată automat."
-                            )
-                        elif not selected_school_document.get("first_accessed_at_utc"):
-                            st.info(
-                                "ℹ️ Prima accesare era deja înregistrată în sistem. "
-                                "Documentul poate fi consultat în continuare."
-                            )
+                            st.success("✅ Confirmarea primirii a fost transmisă automat dirigintelui." if individual_report else
+                                       "✅ Documentul a fost accesat. Confirmarea de primire și luare la cunoștință a fost înregistrată automat.")
+                        elif not teacher_mode and not selected_school_document.get("first_accessed_at_utc"):
+                            st.info("ℹ️ Prima accesare era deja înregistrată în sistem. Documentul poate fi consultat în continuare.")
                     except DocumentStorageError as ex:
-                        st.session_state.pop(access_key, None)
-                        st.error(
-                            f"Documentul nu poate fi accesat sau confirmat în siguranță: {ex}"
-                        )
+                        st.session_state.pop(access_key,None)
+                        st.error(f"Documentul nu poate fi accesat sau confirmat în siguranță: {ex}")
 
                 opened_document = st.session_state.get(access_key)
                 if (
