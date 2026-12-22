@@ -121,8 +121,8 @@ def generate_diriginte_pdf(report, *, archived=False):
     p(f"{CLASS_NAME}  |  Situație cumulativă {start} – {cutoff}", "subtitle")
     p(f"Întocmit de prof. ec. Gherman Octavian-Theodor · Data încheierii intervalului: {end}", "body")
     p(f"{kind}  |  Date confirmate la {stamp} (ora României)", "note")
-    if report.get("revision") == 2:
-        p("Revizia 02 · raport corectat la " + report["revised_at"][:16].replace("T", " ") +
+    if report.get("revision") in (2, 3):
+        p(f"Revizia {report['revision']:02d} · raport revizuit la " + report["revised_at"][:16].replace("T", " ") +
           " · păstrează momentul de referință al documentului inițial.", "note")
     if not report["final_ready"]:
         p(f"Raportul final devine disponibil după ultima zi a intervalului și înregistrarea notelor la purtare. Note lipsă pentru intervalele încheiate: {report['missing_conduct']}.", "note")
@@ -195,6 +195,19 @@ def generate_diriginte_pdf(report, *, archived=False):
     p("Metodologie și limite de interpretare","h2")
     p("ROFUIP (OME 5726/2024, cu modificările ulterioare), art. 107–109 și 117–119; Statutul elevului, art. 28; HG 732/04.09.2025, cu modificările ulterioare, metodologia burselor, art. 19. Calculul purtării reutilizează regula deja implementată în Catalog Online. Raportul are rol de analiză și fundamentare a măsurilor educaționale; nu finalizează situația școlară și nu suspendă automat burse.","note")
     p("Sursă: catalogul Excel, registrul de gestiune a elevilor, registrul purtării și registrul motivărilor, verificate din aceeași revizie privată. Identificator revizie: "+source,"note")
+    story.append(PageBreak())
+    heading("Informare oficială adresată părinților și reprezentanților legali")
+    if archived:
+        p("Prezentul document reprezintă informarea oficială întocmită de profesorul diriginte cu privire la rezultatele și evoluția școlară, situația disciplinară și frecvența elevilor.", "body")
+    else:
+        p("Text destinat raportului final arhivat. Această previzualizare nu constituie o informare oficială transmisă părinților.", "body")
+    p("Comunicarea individuală a informării către părinte/reprezentantul legal, prin mijloace electronice convenite de comun acord, reprezintă transmiterea oficială spre luare la cunoștință a situației școlare, disciplinare și a absenteismului propriului copil. Confirmarea primirii sau accesării permite documentarea comunicării, iar confirmarea expresă a luării la cunoștință atestă aceasta. Simpla expediere a unui mesaj nu dovedește, prin ea însăși, citirea lui.", "body")
+    p("Responsabilitatea părintelui de a se informa", "h2")
+    p("În conformitate cu contractul educațional și cu ROFUIP, obligația unității de învățământ de a informa periodic părintele este însoțită de obligația activă a acestuia de a urmări situația propriului copil, de a consulta periodic informațiile școlare disponibile și de a menține legătura cu profesorul diriginte cel puțin lunar, prin mijloace agreate reciproc. Responsabilitatea părintelui nu se limitează, așadar, la a aștepta să fie informat, ci presupune și demersuri proprii de informare și colaborare în interesul elevului.", "body")
+    p("Aplicarea regulamentelor școlare", "h2")
+    p("Măsurile prevăzute de regulamentele școlare se aplică potrivit condițiilor și procedurilor legale, având în vedere atât obligația școlii de a informa, cât și obligația părintelui de a se informa. Neconsultarea informațiilor puse la dispoziție sau lipsa demersurilor de informare din partea părintelui nu exonerează, prin ea însăși, elevul de aplicarea măsurilor prevăzute de regulamentele școlare. Prezenta informare nu înlocuiește comunicările individuale obligatorii ale eventualelor sancțiuni și nu restrânge dreptul la apărare sau la contestare.", "body")
+    p("Confidențialitate: fiecărui părinte îi sunt comunicate informații nominale numai despre propriul copil; situațiile colective destinate părinților se comunică în formă anonimizată.", "note")
+    p("Temei: ROFUIP, aprobat prin OME nr. 5.726/2024, art. 153 alin. (1)–(2), art. 157 alin. (4) și anexa nr. 5 (modelul contractului educațional), cu modificările ulterioare; Statutul elevului, aprobat prin OME nr. 5.707/2024, art. 16–17.", "note")
     story.append(Spacer(1,10))
     p("Diriginte, prof. ec. Gherman Octavian-Theodor","body")
 

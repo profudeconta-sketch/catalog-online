@@ -162,6 +162,45 @@ class ReportTests(unittest.TestCase):
         self.assertIn("M6",str(future["sections"]["corigenti"]["rows"]))
         self.assertEqual(future["totals"]["total"],54)
 
+    def test_official_notice_in_final_and_preview(self):
+        r=self.report()
+        final=PdfReader(BytesIO(generate_diriginte_pdf(r,archived=True)))
+        last=final.pages[-1].extract_text().replace("\n"," ")
+        for phrase in ("Informare oficială adresată părinților și reprezentanților legali",
+                       "transmiterea oficială spre luare la cunoștință",
+                       "cel puțin lunar", "nu exonerează", "contractul educațional",
+                       "nu înlocuiește comunicările individuale obligatorii",
+                       "propriul copil", "art. 157"):
+            self.assertIn(phrase,last)
+        preview=PdfReader(BytesIO(generate_diriginte_pdf(r))).pages[-1].extract_text().replace("\n"," ")
+        self.assertIn("nu constituie o informare oficială transmisă",preview)
+        self.assertNotIn("Prezentul document reprezintă informarea oficială",preview)
+
+    def test_revision_three_requires_exact_same_report_data(self):
+        original=self.report()
+        original["source_sha256"]={"test":"x"}
+        revision=dict(original,revision=2,revised_at=NOW.isoformat(),
+                      supersedes_report_sha256=storage._digest(storage._canonical(original)))
+        notice=dict(revision,revision=3,parent_notice_version=1,revised_at=NOW.isoformat(),
+                    supersedes_report_sha256=storage._digest(storage._canonical(revision)))
+        def pack(r):
+            return storage._pack(r,generate_diriginte_pdf(r,archived=True))
+        raw1,raw2,raw3=map(pack,(original,revision,notice))
+        files={storage.archive_path(2):(raw1,"original"),
+               storage.interval_2_revision_path(2):(raw2,"revision2"),
+               storage.interval_2_revision_path(3):(raw3,"revision3")}
+        with patch.object(storage,"private_read",side_effect=lambda path:files.get(path,(None,None))):
+            self.assertEqual(storage.read_archived_report(2),storage._unpack(raw3,2))
+            altered=dict(notice,totals=dict(notice["totals"],total=999))
+            files[storage.interval_2_revision_path(3)]=(pack(altered),"bad")
+            with self.assertRaises(dr.ReportError):
+                storage.read_archived_report(2)
+            files[storage.interval_2_revision_path(3)]=(raw3,"revision3")
+            del files[storage.interval_2_revision_path(2)]
+            with self.assertRaises(dr.ReportError):
+                storage.read_archived_report(2)
+        self.assertEqual(files[storage.archive_path(2)][0],raw1)
+
     def test_revision_preferred_only_if_original_matches(self):
         original=self.report()
         original["source_sha256"]={"test":"x"}
