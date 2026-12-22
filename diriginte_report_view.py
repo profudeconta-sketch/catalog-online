@@ -6,7 +6,7 @@ from diriginte_report import BUCHAREST, INTERVALS, YEAR, current_interval, fmt, 
 from diriginte_report_storage import archive_current_report, prepare_current_report, read_archived_report
 from diriginte_report_pdf import generate_diriginte_pdf
 
-STATE_KEY = "_diriginte_interval_report"
+STATE_KEY = "_diriginte_interval_report_v2"
 
 
 def render_diriginte_interval_report(token):
@@ -30,9 +30,9 @@ def render_diriginte_interval_report(token):
     live = bool(current and current.number == interval and today < date(2027,9,1))
     # Consultăm automat arhiva o singură dată la selectarea intervalului.
     # Nu relansăm analiza catalogului și nu scriem nimic la simpla deschidere.
-    auto_open = st.session_state.get("_diriginte_archive_checked_interval") != interval
+    auto_open = st.session_state.get("_diriginte_archive_checked_interval_v2") != interval
     if auto_open:
-        st.session_state["_diriginte_archive_checked_interval"] = interval
+        st.session_state["_diriginte_archive_checked_interval_v2"] = interval
     first, second = st.columns(2)
     if first.button("📊 Calculează situația la zi", key="diriginte_prepare_report", disabled=not live, use_container_width=True):
         st.session_state.pop(STATE_KEY,None)
@@ -68,7 +68,11 @@ def render_diriginte_interval_report(token):
     report = state["report"]
     archived = state["archived"]
     if archived:
-        st.success(f"Raport de interval arhivat; situația la {report['cutoff']}.")
+        label = "Raport revizuit (revizia 02)" if report.get("revision") == 2 else "Raport de interval"
+        st.success(f"{label} arhivat; situația la {report['cutoff']}.")
+        if report.get("revision") == 2:
+            st.caption("Versiunea inițială este păstrată separat în arhiva privată.")
+
     else:
         st.caption(f"Previzualizare · date confirmate la {report['captured_at'][:16].replace('T',' ')}. "
                    "Actualizați înainte de arhivare dacă au fost înregistrate date noi.")
@@ -91,6 +95,9 @@ def render_diriginte_interval_report(token):
         else:
             st.info("Raportul final se poate întocmi din ultima zi a intervalului.")
 
+    if report.get("excluded_subjects"):
+        st.caption("Intervalul II: TIC, M5 și M6 sunt excluse din evaluarea disciplinelor. "
+                   "Totalurile absențelor consemnate rămân integrale.")
     totals=report["totals"]
     c1,c2,c3=st.columns(3)
     c1.metric("Elevi activi",totals["students"])
@@ -100,12 +107,15 @@ def render_diriginte_interval_report(token):
     a.metric("Motivate",totals["motivated"])
     b.metric("Nemotivate",totals["unmotivated"])
     kind="Raport" if archived else "Previzualizare"
+    suffix = "_revizia_02" if report.get("revision") == 2 else ""
     st.download_button(f"📥 Descarcă {kind.lower()} PDF",state["pdf"],
-                       file_name=f"{kind}_Diriginte_IX_TH_{YEAR}_I{interval}_{report['cutoff']}.pdf",
+                       file_name=f"{kind}_Diriginte_IX_TH_{YEAR}_I{interval}_{report['cutoff']}{suffix}.pdf",
                        mime="application/pdf",key="diriginte_interval_pdf",use_container_width=True)
     with st.expander("Indicatori detaliați și măsuri propuse", expanded=False):
         for key in ("top_medii", "ultime_medii", "frecventa", "absente", "nemotivate", "discipline",
-                    "corigenti", "neclasificati", "repere", "purtare", "burse", "parinti"):
+                    "corigenti", "neclasificati", "repere", "purtare", "purtare_praguri", "burse", "parinti"):
+            if key not in report["sections"]:
+                continue
             section = report["sections"][key]
             st.markdown("#### "+section["title"])
             if section["note"]:

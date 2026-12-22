@@ -17,7 +17,7 @@ import urllib.request
 
 import openpyxl
 
-from diriginte_report import BUCHAREST, YEAR, INTERVALS, ReportError, build_report, current_interval
+from diriginte_report import BUCHAREST, YEAR, INTERVALS, INTERVAL_2_EXCLUDED, ReportError, build_report, current_interval
 from diriginte_report_pdf import generate_diriginte_pdf
 from document_storage import PRIVATE_REPO, DOCUMENT_ROOT, DocumentConflictError, private_read, private_write
 
@@ -106,6 +106,11 @@ def archive_path(interval_number):
     return f"{ROOT}/interval_{interval_number:02}.json"
 
 
+def interval_2_revision_path():
+    """Copie corectată, separată de documentul inițial imuabil."""
+    return f"{ROOT}/interval_02_revizia_02.json"
+
+
 def _pack(report, pdf):
     if not report.get("final_ready") or not pdf.startswith(b"%PDF-"):
         raise ReportError("Raportul nu este pregătit pentru arhivare.")
@@ -134,13 +139,33 @@ def _unpack(raw, interval_number):
         raise ReportError("Integritatea arhivei raportului nu poate fi confirmată.") from exc
 
 
-def read_archived_report(interval_number):
-    raw,sha = private_read(archive_path(interval_number))
+def _read_archive_file(path, interval_number):
+    raw,sha = private_read(path)
     if raw is None and sha is None:
         return None
     if raw is None or sha is None:
         raise ReportError("Arhiva nu a fost confirmată.")
     return _unpack(raw,interval_number)
+
+
+def read_archived_report(interval_number):
+    original = _read_archive_file(archive_path(interval_number), interval_number)
+    if interval_number != 2:
+        return original
+    revised = _read_archive_file(interval_2_revision_path(), interval_number)
+    if revised is None:
+        return original
+    if original is None:
+        raise ReportError("Raportul inițial necesar verificării reviziei lipsește.")
+    previous, _ = original
+    corrected, _ = revised
+    if (corrected.get("revision") != 2
+        or corrected.get("supersedes_report_sha256") != _digest(_canonical(previous))
+        or corrected.get("excluded_subjects") != list(INTERVAL_2_EXCLUDED)
+        or any(corrected.get(key) != previous.get(key) for key in
+               ("source_commit","source_sha256","captured_at","cutoff","interval","year"))):
+        raise ReportError("Revizia raportului nu corespunde documentului inițial.")
+    return revised
 
 
 def archive_current_report(token, interval_number, expected_sources, *, now=None):
