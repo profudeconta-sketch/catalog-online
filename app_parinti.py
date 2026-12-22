@@ -843,7 +843,7 @@ else:
                     st.warning("🔔 Document nou de la școală. Confirmarea de primire și luare la cunoștință va fi înregistrată numai când apăsați butonul de mai jos.")
 
                 role_key = "teacher" if teacher_mode else "parent"
-                access_key = f"school_document_access_{role_key}_{student_found[3]}_{selected_school_document_id}"
+                access_key = f"school_document_access_{role_key}_{student_found[3]}_{selected_school_document_id}_{selected_school_document.get('sha256', '')}"
                 open_label = ("📄 Verifică documentul (fără confirmare)" if teacher_mode else
                               "📄 Deschide raportul individual și confirmă primirea" if individual_report else
                               "📄 Deschide documentul și confirmă luarea la cunoștință")

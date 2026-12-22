@@ -10,7 +10,7 @@ import openpyxl
 
 from diriginte_report import BUCHAREST, YEAR, INTERVALS, build_report, current_interval
 from diriginte_report_pdf import generate_diriginte_pdf
-from diriginte_report_storage import SOURCE_PATHS, ROOT, archive_path, _pack, _canonical, _digest, read_archived_report
+from diriginte_report_storage import SOURCE_PATHS, ROOT, archive_path, interval_2_revision_path, _pack, _canonical, _digest, read_archived_report
 from individual_diriginte_pdf import generate_individual_diriginte_pdf
 from individual_report_git import PrivateReportGit
 from document_storage import (DOCUMENT_ROOT, REGISTRY_PATH, DocumentConflictError,
@@ -249,3 +249,65 @@ def open_individual_report(token, *, student_rm_pg, student_name, document_id, p
             return dict(src),content,True
         except DocumentConflictError:continue
     raise DocumentConflictError("Confirmarea nu a fost salvată în siguranță; reîncercați.")
+
+
+def plan_unopened_presentation_revision(client, base, now):
+    """Revizia 04: doar prezentarea, fără schimbarea datelor și fără falsificarea confirmărilor.
+
+    Varianta anterioară și traseul ei rămân imuabile. Identificatorul notificării
+    rămâne același numai când nicio confirmare de acces nu a fost înregistrată.
+    O accesare concurentă impune revalidare (CAS); nu se pierde nicio confirmare.
+    """
+    if now.tzinfo is None:
+        raise DocumentStorageError("Ora reviziei nu este validă.")
+    number=2
+    archived=read_archived_report(number,reader=lambda p:client.read(p,base,optional=True))
+    if not archived or archived[0].get("revision")!=3:
+        raise DocumentStorageError("Este necesară revizia 03 confirmată.")
+    report,individual=_snapshot(client,base,now.astimezone(BUCHAREST),number,archived)
+    raw_registry,_=client.read(REGISTRY_PATH,base)
+    registry=_registry(raw_registry,"documents")
+    path=manifest_path(number)
+    raw_manifest,_=client.read(path,base)
+    manifest,docs=_manifest(raw_manifest,registry,number)
+    if manifest["report_hash"]!=_digest(_canonical(report)) or len(individual)!=len(docs):
+        raise DocumentStorageError("Raportul publicat nu corespunde reviziei 03.")
+    ids={d["id"] for d in docs}
+    if any(d.get("first_accessed_at_utc") or d.get("confirmation_document_id") or d.get("status")!="NECITIT" for d in docs) or any(r.get("source_document_id") in ids for r in registry["documents"]):
+        raise DocumentStorageError("Există confirmări; versiunea publicată nu se înlocuiește fără un flux distinct de revizie.")
+    utc=now.astimezone(timezone.utc).isoformat()
+    revised=dict(report,revision=4,revised_at=now.astimezone(BUCHAREST).isoformat(),supersedes_report_sha256=_digest(_canonical(report)))
+    report_hash=_digest(_canonical(revised))
+    lookup={d["student_key"]:d for d in docs}
+    files={}
+    specs=[]
+    for student,subjects,eligible,conduct in individual:
+        key=normalize_student_key(student["key"])
+        rec=lookup.pop(key,None)
+        if rec is None:
+            raise DocumentStorageError("Elevul nu corespunde publicării inițiale.")
+        old,_=client.read(rec["stored_path"],base)
+        if _digest(old)!=rec["sha256"]:
+            raise DocumentStorageError("PDF-ul anterior nu poate fi verificat.")
+        pdf=generate_individual_diriginte_pdf(student,subjects,eligible,conduct,revised)
+        new_id=hashlib.sha256(f"raport-revizie-04|{rec['id']}".encode()).hexdigest()[:32]
+        stored=f"{DOCUMENT_ROOT}/{YEAR}/{key}/{new_id}.pdf"
+        filename=f"Informare_oficiala_individuala_intervalul_02_{report['cutoff']}_revizia_04.pdf"
+        filename,mime,pdf=validate_upload(filename,"application/pdf",pdf)
+        rec.update(previous_pdf_sha256=rec["sha256"],previous_stored_path=rec["stored_path"],presentation_revision=4,
+                   revised_at_utc=utc,report_hash=report_hash,original_filename=filename,stored_path=stored,
+                   mime_type=mime,size_bytes=len(pdf),sha256=_digest(pdf))
+        files[stored]=pdf
+        specs.append({k:rec[k] for k in ("id","student_key","sha256","stored_path")})
+    if lookup:
+        raise DocumentStorageError("Publicarea inițială nu este completă.")
+    previous_manifest=f"{ROOT}/interval_02_publicare_individuala_revizia_03.json"
+    files[previous_manifest]=raw_manifest
+    files[interval_2_revision_path(4)]=_pack(revised,generate_diriginte_pdf(revised,archived=True))
+    new_paths=set(files)
+    revised_manifest=dict(manifest,report_hash=report_hash,documents=specs,presentation_revision=4,revised_at_utc=utc,
+                          supersedes_manifest_sha256=_digest(raw_manifest))
+    files[path]=_canonical(revised_manifest)
+    files[REGISTRY_PATH]=_canonical(registry)
+    _manifest(files[path],registry,number)
+    return dict(status="READY",count=len(specs),interval=number,files=files,new_paths=new_paths,manifest=revised_manifest)

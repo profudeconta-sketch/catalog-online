@@ -14,9 +14,10 @@ from test_diriginte_report import synthetic, NOW
 from document_storage import REGISTRY_PATH, DocumentConflictError, DocumentStorageError, normalize_student_key
 from notification_storage import NOTIFICATION_REGISTRY_PATH, RECIPIENT_TEACHER
 from diriginte_report import BUCHAREST
-from diriginte_report_storage import SOURCE_PATHS, archive_path, _pack, _unpack, _digest, _canonical
+from diriginte_report_pdf import generate_diriginte_pdf
+from diriginte_report_storage import SOURCE_PATHS, archive_path, interval_2_revision_path, read_archived_report, _pack, _unpack, _digest, _canonical
 from individual_report_publication import (plan_publication, publish_due_report, publication_status,
-                                            open_individual_report, REPORT_TYPE, RECEIPT_EVENT, manifest_path)
+                                            open_individual_report, REPORT_TYPE, RECEIPT_EVENT, manifest_path, plan_unopened_presentation_revision)
 
 
 class FakeGit:
@@ -79,6 +80,7 @@ class IndividualReportTests(unittest.TestCase):
             self.assertTrue(all(f"Elev Test {i}" not in text for i in range(1,8) if i!=n))
             self.assertTrue(all(x in text for x in ("INFORMARE OFICIALĂ INDIVIDUALĂ","Purtare și frecvență","contractului educațional")))
             self.assertNotIn("TEST/",text)
+            self.assertNotIn("Discipline sub reperul orientativ al numărului de note",text)
         notif=json.loads(client.read(NOTIFICATION_REGISTRY_PATH,client.head())[0])
         self.assertEqual(len(notif["events"]),6)
         self.assertEqual(publish_due_report("fake",now=NOW,client=client)["status"],"ALREADY_PUBLISHED")
@@ -147,6 +149,39 @@ class IndividualReportTests(unittest.TestCase):
         with self.assertRaises(DocumentStorageError):
             open_individual_report("fake",student_rm_pg="TEST/1",student_name="Elev Test 1",document_id=d["id"],parent_authenticated=True,client=client)
         self.assertEqual(client.writes,1)
+
+    def test_unopened_revision_preserves_data_and_refuses_confirmed_access(self):
+        client=fake()
+        original_plan=plan_publication(client,client.head(),NOW)
+        raw=original_plan["files"][archive_path(2)]
+        original,_=_unpack(raw,2)
+        rev2=dict(original,revision=2,revised_at=NOW.isoformat(),supersedes_report_sha256=_digest(_canonical(original)))
+        rev3=dict(rev2,revision=3,parent_notice_version=1,supersedes_report_sha256=_digest(_canonical(rev2)))
+        archives={archive_path(2):raw,interval_2_revision_path(2):_pack(rev2,generate_diriginte_pdf(rev2,archived=True)),interval_2_revision_path(3):_pack(rev3,generate_diriginte_pdf(rev3,archived=True))}
+        client.publish(client.head(),archives,new_paths=set(archives),message="archives")
+        publish_due_report("fake",now=NOW,client=client)
+        base=client.head(); old=publication_status("fake",2,client=client)
+        plan=plan_unopened_presentation_revision(client,base,NOW)
+        self.assertEqual(plan["count"],6)
+        self.assertNotIn(NOTIFICATION_REGISTRY_PATH,plan["files"])
+        client.publish(base,plan["files"],new_paths=plan["new_paths"],message="rev04")
+        new=publication_status("fake",2,client=client)
+        self.assertEqual({d["id"] for d in old["documents"]},{d["id"] for d in new["documents"]})
+        for d in old["documents"]:
+            self.assertEqual(client.read(d["stored_path"],client.head())[0],client.read(d["stored_path"],base)[0])
+        for d in new["documents"]:
+            body=" ".join(p.extract_text() for p in PdfReader(BytesIO(client.read(d["stored_path"],client.head())[0])).pages)
+            self.assertNotIn("Discipline sub reperul orientativ",body)
+        rev4,pdf=read_archived_report(2,reader=lambda p:client.read(p,client.head(),optional=True))
+        self.assertEqual(rev4["revision"],4)
+        self.assertEqual(rev4["sections"],rev3["sections"])
+        self.assertNotIn("Atenționare · note sub reperul anual"," ".join(p.extract_text() for p in PdfReader(BytesIO(pdf)).pages))
+        # Un raport deja accesat nu poate fi înlocuit sub același ID.
+        client.revision=base
+        d=next(x for x in old["documents"] if x["student_key"]==normalize_student_key("TEST/1"))
+        open_individual_report("fake",student_rm_pg="TEST/1",student_name="Elev Test 1",document_id=d["id"],parent_authenticated=True,client=client,now=NOW)
+        with self.assertRaises(DocumentStorageError):
+            plan_unopened_presentation_revision(client,client.head(),NOW)
 
     def test_workflow_private_no_secret_new_token_and_scope(self):
         template=Path("private_report_workflow_template.yml").read_text()

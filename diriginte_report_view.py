@@ -107,9 +107,9 @@ def render_diriginte_interval_report(token, student_names=None):
     report = state["report"]
     archived = state["archived"]
     if archived:
-        label = f"Raport revizuit (revizia {report['revision']:02d})" if report.get("revision") in (2, 3) else "Raport de interval"
+        label = f"Raport revizuit (revizia {report['revision']:02d})" if report.get("revision") in (2, 3, 4) else "Raport de interval"
         st.success(f"{label} arhivat; situația la {report['cutoff']}.")
-        if report.get("revision") in (2, 3):
+        if report.get("revision") in (2, 3, 4):
             st.caption("Versiunile anterioare sunt păstrate separat în arhiva privată.")
 
     else:
@@ -146,19 +146,19 @@ def render_diriginte_interval_report(token, student_names=None):
     a.metric("Motivate",totals["motivated"])
     b.metric("Nemotivate",totals["unmotivated"])
     kind="Raport" if archived else "Previzualizare"
-    suffix = f"_revizia_{report['revision']:02d}" if report.get("revision") in (2, 3) else ""
+    suffix = f"_revizia_{report['revision']:02d}" if report.get("revision") in (2, 3, 4) else ""
     st.download_button(f"📥 Descarcă {kind.lower()} PDF",state["pdf"],
                        file_name=f"{kind}_Diriginte_IX_TH_{YEAR}_I{interval}_{report['cutoff']}{suffix}.pdf",
                        mime="application/pdf",key="diriginte_interval_pdf",use_container_width=True)
     with st.expander("Indicatori detaliați și măsuri propuse", expanded=False):
         for key in ("top_medii", "ultime_medii", "frecventa", "absente", "nemotivate", "discipline",
-                    "corigenti", "neclasificati", "repere", "purtare", "purtare_praguri", "burse", "parinti"):
+                    "corigenti", "neclasificati", "purtare", "purtare_praguri", "burse", "parinti"):
             if key not in report["sections"]:
                 continue
             section = report["sections"][key]
             st.markdown("#### "+section["title"])
             if section["note"]:
-                st.caption(section["note"])
+                st.caption(section["note"].replace(" și din tabelul reperelor", ""))
             if section["rows"]:
                 st.dataframe([dict(zip(section["columns"],row)) for row in section["rows"]],
                              hide_index=True,use_container_width=True)

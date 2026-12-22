@@ -14,8 +14,8 @@ from document_storage import PRIVATE_REPO, DOCUMENT_ROOT, DocumentStorageError, 
 from diriginte_report_storage import SOURCE_PATHS
 
 _SHA = re.compile(r"[0-9a-f]{40}")
-_WRITE_PATH = re.compile(r"documente_scolare/(?:registru_documente\.json|registru_notificari\.json|2026-2027/[0-9a-f]{24}/[0-9a-f]{32}\.pdf|rapoarte_diriginte/2026-2027/interval_0[1-5](?:_publicare_individuala)?\.json)")
-_READ_ARCHIVE = re.compile(r"documente_scolare/rapoarte_diriginte/2026-2027/interval_02_revizia_0[23]\.json")
+_WRITE_PATH = re.compile(r"documente_scolare/(?:registru_documente\.json|registru_notificari\.json|2026-2027/[0-9a-f]{24}/[0-9a-f]{32}\.pdf|rapoarte_diriginte/2026-2027/(?:interval_0[1-5](?:_publicare_individuala)?|interval_02_revizia_04|interval_02_publicare_individuala_revizia_03)\.json)")
+_READ_ARCHIVE = re.compile(r"documente_scolare/rapoarte_diriginte/2026-2027/interval_02_revizia_0[234]\.json|documente_scolare/rapoarte_diriginte/2026-2027/interval_02_publicare_individuala_revizia_03\.json")
 
 
 def _sha(data):
