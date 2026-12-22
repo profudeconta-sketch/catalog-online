@@ -141,8 +141,8 @@ def _unpack(raw, interval_number):
         raise ReportError("Integritatea arhivei raportului nu poate fi confirmată.") from exc
 
 
-def _read_archive_file(path, interval_number):
-    raw,sha = private_read(path)
+def _read_archive_file(path, interval_number, reader=None):
+    raw,sha = (reader or private_read)(path)
     if raw is None and sha is None:
         return None
     if raw is None or sha is None:
@@ -150,12 +150,12 @@ def _read_archive_file(path, interval_number):
     return _unpack(raw,interval_number)
 
 
-def read_archived_report(interval_number):
-    original = _read_archive_file(archive_path(interval_number), interval_number)
+def read_archived_report(interval_number, *, reader=None):
+    original = _read_archive_file(archive_path(interval_number), interval_number, reader)
     if interval_number != 2:
         return original
-    revised = _read_archive_file(interval_2_revision_path(2), interval_number)
-    official = _read_archive_file(interval_2_revision_path(3), interval_number)
+    revised = _read_archive_file(interval_2_revision_path(2), interval_number, reader)
+    official = _read_archive_file(interval_2_revision_path(3), interval_number, reader)
     if revised is None:
         if official is not None:
             raise ReportError("Revizia 02 necesară verificării reviziei 03 lipsește.")

@@ -59,7 +59,7 @@ DOCUMENT_CATEGORIES = {
         "ALTE_DOCUMENTE_JUSTIFICATIVE",
     },
     "MOTIVARE_PARINTE": {"MOTIVARE_ABSENTE_PARINTE"},
-    "SCOALA_CATRE_PARINTE": {"INSTIINTARE", "DOCUMENT_SCOALA"},
+    "SCOALA_CATRE_PARINTE": {"INSTIINTARE", "DOCUMENT_SCOALA", "RAPORT_INDIVIDUAL_DIRIGINTE"},
     "CONFIRMARE_PRIMIRE": {"CONFIRMARE_ACCES_DOCUMENT"},
 }
 
@@ -541,6 +541,8 @@ def register_first_school_document_access(*, student_rm_pg, student_name, docume
         source = source_matches[0]
         if source.get("direction") != "SCOALA_PARINTE":
             raise DocumentStorageError("Prima accesare poate fi înregistrată numai pentru documente Școală → Părinte.")
+        if source.get("document_type") == "RAPORT_INDIVIDUAL_DIRIGINTE":
+            raise DocumentStorageError("Raportul individual necesită confirmarea atomică dedicată.")
 
         existing = [
             item for item in registry["documents"]

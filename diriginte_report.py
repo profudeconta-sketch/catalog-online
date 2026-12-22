@@ -340,7 +340,7 @@ def _analysis(students, sections, totals, month):
     return dict(strengths=strong, weaknesses=weak, actions=actions)
 
 
-def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, interval_number, source_commit):
+def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, interval_number, source_commit, individual_sink=None):
     """Raport pe situația curentă, cu același reper temporal pentru toate sursele."""
     if not isinstance(captured, datetime) or captured.tzinfo is None:
         raise ReportError("Momentul raportului nu este confirmat.")
@@ -399,6 +399,11 @@ def build_report(wb, profiles, conduct_registry, excuse_registry, *, captured, i
                              projected=int(projected), penalty=penalty, steps_total=steps_total,
                              steps_subject=steps_subject, thresholds=thresholds,
                              scholarship=scholarship, monthly=monthly, excuses=excuses))
+        if individual_sink is not None:
+            own_conduct = tuple((n, grades[(key,n)]["grade"], grades[(key,n)]["awarded_on"])
+                                for n in complete_intervals if (key,n) in grades
+                                and date.fromisoformat(grades[(key,n)]["awarded_on"]) <= cutoff)
+            individual_sink(students[-1], tuple(subjects), tuple(eligible), own_conduct)
     students.sort(key=_order)
     ranked = [s for s in students if s["mg"] is not None]
     totals = dict(students=len(students), excluded=len(identities)-len(active), averages=len(ranked),
